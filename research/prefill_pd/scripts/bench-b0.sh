@@ -9,8 +9,11 @@ fi
 out=$1; input=$2; output=$3; rate=$4; prefix_pct=$5; repeat=$6; requests=$7
 : "${MODEL:?}" "${BASELINE_COMMIT:?}"
 [[ $(uname -s) == Linux ]] || { echo 'Linux NVIDIA server required' >&2; exit 1; }
-[[ $(git rev-parse HEAD) == "$BASELINE_COMMIT" ]]
-git diff --quiet HEAD -- vllm tests examples requirements
+code=(vllm tests examples requirements csrc rust cmake
+      CMakeLists.txt setup.py pyproject.toml)
+git merge-base --is-ancestor "$BASELINE_COMMIT" HEAD
+git diff --quiet "$BASELINE_COMMIT" -- "${code[@]}"
+[[ -z $(git ls-files --others --exclude-standard -- "${code[@]}") ]]
 for value in "$input" "$output" "$prefix_pct" "$repeat" "$requests"; do
   [[ $value =~ ^[0-9]+$ ]] || exit 2
 done
@@ -29,7 +32,7 @@ cmd=(.venv/bin/vllm bench serve --backend vllm --base-url http://localhost:8192
   --result-dir "$out" --result-filename result.json)
 printf '%q ' "${cmd[@]}" > "$out/command.sh"
 printf '\n' >> "$out/command.sh"
-git rev-parse HEAD > "$out/revision.txt"
+printf "HEAD=%s\nBASELINE_COMMIT=%s\n" "$(git rev-parse HEAD)" "$BASELINE_COMMIT" > "$out/revision.txt"
 git status --porcelain > "$out/git-status.txt"
 uv pip freeze > "$out/packages.txt"
 nvidia-smi -q > "$out/gpu.txt"

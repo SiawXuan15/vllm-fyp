@@ -1,160 +1,303 @@
-# B0: reproducible baseline preparation
+# B0: Reproducible Baseline
 
-## Scope and inspected revision
+## 1. Objective
 
-Baseline: `355553ac22dca4080929ea8f88a446f15df1f3ba`.
-Development host is Apple Silicon; execute serving and benchmarks only on a Linux
-NVIDIA server. No performance or correctness results are available yet.
+B0 establishes the performance baseline for the existing vLLM Prefill-Decode Disaggregation (PDD) architecture before introducing PrefillOnly-inspired optimizations.
 
-Source findings (paths relative to repository root):
+The experimental configurations are:
 
-| Feature | Evidence and implication |
-| --- | --- |
-| Chunked prefill | `vllm/v1/core/sched/scheduler.py` schedules token budgets and partial prefills. This is not proof of the paper's layer-wise hybrid prefilling. |
-| Prefix caching | `vllm/v1/core/kv_cache_manager.py`, `block_pool.py`, and `single_type_kv_cache_manager.py` already manage reusable blocks. Keep caching enabled in B0 and record actual hit rates. |
-| CPU KV offload | `vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py`, `simple_cpu_offload_connector.py`, and `vllm/v1/kv_offload/` already exist. `tests/v1/kv_connector/nixl_integration/run_multi_connector_accuracy_test.sh` covers NIXL plus offloading. M1 must distinguish existing cache offloading from proposed active-layer offloading. |
-| Scheduling | `vllm/v1/core/sched/request_queue.py` exposes FCFS and priority queues. These do not implement cache-aware JCT prediction and continuous recalibration. No such implementation was identified in the inspected scheduler paths. |
-| Hybrid prefilling | No general implementation of the paper's non-attention-layer chunking was identified in the inspected scheduler/config/compilation paths. This is a scoped finding, not a repository-wide absence proof. |
-| Transfer lifetime | Scheduler `_free_request` consults connector completion; blocks can remain held until `finished_sending`. Preserve this contract. NIXL also uses leases and heartbeats. |
-| PD routing | Use `tests/v1/kv_connector/nixl_integration/toy_proxy_server.py`, as specified in `docs/features/nixl_connector_usage.md`; a generic sequential proxy is not interchangeable. |
+| Configuration | Hybrid Prefilling | JCT-aware Scheduling |
+| --- | --- | --- |
+| B0 | Disabled | Disabled |
+| E1 | Enabled | Disabled |
+| E2 | Disabled | Enabled |
+| E3 | Enabled | Enabled |
 
-The [PrefillOnly paper](https://arxiv.org/html/2505.07203v1) chunks non-attention
-operations within a forward pass and recalibrates scheduling estimates as prefix
-cache contents change. Its experiments discard unneeded suffix KV; CPU offloading
-is discussed as an alternative. PD decoding needs that KV, so discarding it is
-not an applicable optimization. See also the
-[PD RFC](https://github.com/vllm-project/vllm/issues/19038).
+Only the prefill worker will be optimized. The decode worker and NIXL connector remain unchanged.
 
-## Freeze the server configuration
+CPU KV-cache offloading and suffix KV-cache discarding are outside the implementation scope. Full KV-cache information required by the decode worker must be preserved.
 
-1. Use two exclusive GPUs on one Linux host, one per worker, TP=1. Select a dense
-   causal model supported by NIXL that fits both GPUs. Hardware/model selection
-   remains open until a server is available. The supplied memory/token budgets
-   are starting values, not validated capacity claims.
-2. Check out the pinned commit. Follow repository environment setup with `uv venv
-   --python 3.12`, `uv pip install -r requirements/lint.txt`, and
-   `.venv/bin/pre-commit install`. Install vLLM using
-   `VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto` and the
-   applicable NIXL requirement from `requirements/kv_connectors.txt`. Install
-   `requirements/test/cuda.in` for integration validation. Verify wheel/source
-   compatibility; preserve installation logs and a reusable container digest or
-   wheel archive, in addition to the captured package freeze.
-3. Download model and tokenizer to an immutable local snapshot. Preserve their
-   repository revision and file SHA256 manifest. Do not use a moving model name.
-4. Copy `configs/b0.env.example`, fill all values, and source it in every terminal.
-   Archive the completed config. Use the same config for all compared runs.
-   Explicit controls are BF16, FCFS, prefix caching, chunked prefill, seed, batch
-   budget, concurrency budget, and GPU memory fraction. Compilation uses this
-   revision's defaults; archive both worker startup logs, including resolved
-   configuration. Do not add eager mode to only one experimental condition.
-5. Start each in a separate terminal and save its log to a unique session folder:
+## 2. Baseline Revision
 
-   ```bash
-   bash research/prefill_pd/scripts/serve-b0.sh prefill
-   bash research/prefill_pd/scripts/serve-b0.sh decode
-   bash research/prefill_pd/scripts/serve-b0.sh proxy
-   ```
+Pinned vLLM commit:
 
-   Wait for both worker health endpoints and the proxy startup log. Archive OS,
-   CPU/RAM, driver/CUDA, GPU topology, transport configuration, clocks/power limits,
-   worker/proxy logs, and a copy/hash of these research scripts alongside runs.
-   Pin the load-generator host and networking as well.
+`b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0`
 
-## Correctness gate before measurement
+Research-only commits on top of this revision are permitted.
 
-Use the existing NIXL `test_accuracy.py` and its `run_accuracy_test.sh` as the
-reference for standalone-versus-PD validation with the selected model. The shell
-harness uses bare Python and broad process cleanup: do not execute it unchanged;
-use a research-local adaptation with `.venv/bin/python` and owned process IDs.
-Install dependencies through uv. Preserve commands, output, model/task details,
-seeds and tolerance. Compare deterministic standalone and PD generations for
-short/long inputs and 1/128/512 outputs; exercise repeated prefixes, concurrency,
-and transfer failure. Require successful requests and actual connector transfers,
-not merely HTTP health. This GPU validation is pending and is a prerequisite to
-accepting B0 results. Output-length 1 still exercises the PD proxy and is not a
-standalone PrefillOnly measurement.
+Baseline verification must ensure that serving-related source files remain unchanged relative to the pinned revision.
 
-## Measurements
+## 3. Experimental Environment
 
-Restart both workers and proxy before **each** condition/repeat to prevent cache
-carryover. Wait for readiness. Each invocation runs 16 warmups and the benchmark's
-initial probe; these warm the first prompt/cache. This is a warm-cache protocol,
-not a cold-cache latency test. Use the same repeat index across configurations to
-replay the same synthetic workload. Repeat indices 1, 2, 3 provide independent
-seeds. Save failures; never reuse or edit result directories.
+| Parameter | Configuration |
+| --- | --- | --- |
+| Development host | Apple Silicon MacBook Air |
+| Execution platform | NSCC ASPIRE 2A |
+| GPU | NVIDIA A100-SXM4-40GB |
+| GPU count | 2 |
+| Prefill worker | 1 GPU |
+| Decode worker | 1 GPU |
+| GPU placement | Same compute node |
+| Tensor parallelism | 1 per worker |
+| Model | meta-llama/Llama-3.1-8B |
+| Precision | BF16 |
+| KV-cache connector | NixlConnector |
+| Installation | Native vLLM source build |
 
-```bash
-mkdir -p research/prefill_pd/results
-bash research/prefill_pd/scripts/bench-b0.sh \
-  research/prefill_pd/results/B0-input4096-r1 4096 128 0.5 0 1 1000
-```
+The model and tokenizer revisions must be recorded and frozen before performance comparisons.
 
-The 0.5 QPS and 1000 requests above are examples, not measured sustainable rates.
-The runner refuses existing output directories, wrong revisions, tracked edits
-in serving-related paths, non-Linux execution, and contexts beyond the config.
-Inspect git-status.txt for untracked source files as an additional acceptance gate.
-A FINISHED marker means command execution ended, not that every request succeeded.
-Require completed=requested, no transfer errors, and expected token lengths.
+## 4. Baseline Server Configuration
 
-| Workload | Conditions |
-| --- | --- |
-| Input scaling | 512, 2048, 4096, 8192, 16384, optionally 32768; output 128; prefix 0; fixed low QPS verified to avoid queue buildup |
-| Output scaling | Input 4096; outputs 1, 128, 512; prefix 0; same low QPS |
-| Rate scaling | Input 4096/output 128/prefix 0; 0.25, 0.50, 0.75, 1.00, 1.25 times calibrated sustainable QPS |
-| Prefix scaling | Input 4096/output 128; prefix percentages 0, 25, 50, 75; fixed rate, e.g. 0.5 times sustainable QPS |
+| Parameter | Initial Value |
+| --- | --- | --- |
+| Maximum model length | 65536 |
+| Maximum batched tokens | 8192 |
+| Maximum sequences | 64 |
+| GPU memory utilization | 0.90 |
+| Prefix caching | Enabled |
+| Existing chunked prefill | Enabled |
+| Scheduling policy | FCFS |
+| Server random seed | 0 |
 
-For calibration, bracket capacity by increasing finite offered QPS, then refine
-between passing/failing rates. Before running, choose TTFT/ITL SLOs and observation
-window. Suggested minimum: 5 minutes and 1000 requests per candidate, three
-repeats; increase request count to cover the window. A sustainable candidate must
-meet the SLOs with all requests successful, achieved rate close to offered rate
-(predeclare tolerance), and no growing worker waiting queue. Sample /metrics
-throughout calibration, not only at endpoints. Select the highest rate passing
-all repeats. Archive calibration runs separately and freeze this rate for all
-comparisons. Never normalize each optimization by its own newly measured capacity.
-Tail estimates from 1000 requests are preliminary; increase sample size and report
-between-repeat variability. Do not average per-run P99s into a pooled P99.
+These values are initial configurations and remain subject to GPU memory and runtime validation.
 
-Prefix percentage means the fraction of input tokens intended to be shared,
-not the fraction of requests that hit cache. The runner subtracts the shared
-prefix from random-input-len because this CLI adds random-prefix-len to it.
-Random text is decoded/re-tokenized: inspect generated token lengths and verify
-token-identical shared prefixes with the frozen tokenizer before accepting the
-prefix experiment. Block alignment and accidental sharing affect actual hits.
-The built-in generator is a reproducible initial workload, not a validated
-multi-prefix fairness trace. Fairness evaluation needs request IDs, per-request
-queue delay and a mixed-length/multiple-prefix workload in a later experiment.
+Any configuration changes required for an optimization must be documented. Additional control experiments should be performed when configuration differences may affect performance independently of the optimization.
 
-## Metric interpretation and outstanding instrumentation
+## 5. Existing vLLM Functionality
 
-- `result.json` includes detailed client latencies and success/throughput data;
-  compare P50/P99 TTFT and P99 ITL. ITL is undefined for a one-token response.
-- Worker `/metrics` snapshots include prefill/queue histograms and cache usage.
-  Before/after deltas include the probe and warmups in this runner; do not present
-  them as measurement-only request statistics. Histograms are not raw GPU timings.
-- Client TTFT includes routing, queueing, prefill, transfer and decoder work.
-  `vllm:request_prefill_time_seconds` is a worker request-stage metric, not isolated
-  CUDA compute time. Separate profiling runs with GPU timelines are required for
-  the primary computation-latency metric.
-- GPU samples are device-wide memory.used at 200 ms intervals. They can miss peaks
-  and include weights, reserved allocator/KV pools and other allocations. They
-  are **not peak tensor allocation**. Use an isolated profiler/memory trace in a
-  separately labeled run to measure transient allocation; do not mix profiled
-  throughput with ordinary B0 throughput.
-- Inspect `vllm/distributed/kv_transfer/kv_connector/v1/nixl/stats.py` and actual
-  exported metrics for connector transfer measurements. Do not derive transfer
-  latency by subtracting independent TTFT summaries. CPU RSS and continuous queue
-  sampling require external process monitoring; these are not captured by this
-  initial runner.
-- Maximum input length must leave space for output (32768+512=33280). Distinguish
-  model context limits, startup allocation failures, and runtime OOM. A grid gives
-  the largest tested successful length, not an exact maximum. Refine the boundary
-  with fixed concurrency/output/config and preserve failed trials.
+The inspected baseline already supports:
 
-## Local verification
+- Scheduler-level chunked prefill.
+- Prefix caching and reusable KV-cache blocks.
+- FCFS and priority scheduling.
+- CPU KV-cache offloading mechanisms.
+- NIXL-based KV-cache transfer.
 
-`bash -n` passes for both scripts. CUDA execution, connector compatibility,
-CLI runtime, model correctness, token-prefix validation, capacity calibration and
-performance measurements remain pending on the GPU server. No system Python or
-local CUDA benchmark was used. Neither uv nor a project .venv was available on
-this development host during preparation.
+Existing scheduler-level chunked prefill is not equivalent to PrefillOnly's layer-wise hybrid prefilling.
+
+Hybrid prefilling targets non-attention operations within a forward pass, rather than simply dividing input tokens into separate scheduler iterations.
+
+JCT-aware scheduling will investigate cache-aware completion-time estimation and scheduling recalibration.
+
+The existing KV-cache ownership and transfer-completion contracts must be preserved.
+
+## 6. Primary Experimental Workloads
+
+The primary workloads are adapted from the PrefillOnly experimental artifact.
+
+| Parameter | WL1 | WL2 |
+| --- | ---: | ---: |
+| Users | 20 | 60 |
+| Requests per user | 50 | 1 |
+| Total requests | 1000 | 60 |
+| Mean user-history length | 14000 | 40000 |
+| User-history standard deviation | 3000 | 10000 |
+| Minimum user-history length | 11000 | 10000 |
+| Maximum user-history length | 17000 | 60000 |
+| Mean document length | 150 | 2 |
+| Dataset seed | 0 | 0 |
+| Proposed output length | 128 | 128 |
+
+The WL2 generation parameters follow the released artifact.
+
+WL1 provides repeated user prefixes and opportunities for prefix-cache reuse.
+
+WL2 provides long-context requests with limited intentional prefix sharing.
+
+The original one-token output configuration is adapted to a proposed 128-token output length to support decode-performance evaluation.
+
+The built-in vLLM synthetic benchmark remains available for supplementary testing but is not the primary experimental workload.
+
+See `workloads/README.md` for generation and reproducibility details.
+
+## 7. Workload Arrival Model
+
+Requests follow a user-level Poisson arrival process.
+
+- Inter-user arrival intervals follow an exponential distribution.
+- Requests belonging to the same user are submitted at 0.1-second intervals.
+- Arrival schedules are generated offline.
+- Requests are submitted asynchronously according to their scheduled timestamps.
+- Identical datasets and arrival schedules are reused across compared configurations.
+
+Arrival scheduling is adapted from the PrefillOnly workload methodology rather than claimed to reproduce its exact original random sequence.
+
+## 8. Dataset Reproducibility
+
+WL1 and WL2 are generated using fixed parameters and random seeds.
+
+The generated datasets are validated using the Llama-3.1-8B tokenizer.
+
+SHA-256 checksums are recorded in:
+
+`workloads/dataset_checksums.sha256`
+
+Generated datasets are excluded from Git and regenerated on the execution platform.
+
+Checksum verification must pass before benchmarking.
+
+## 9. Benchmark Infrastructure
+
+The primary benchmark client is:
+
+`workloads/benchmark_pdd.py`
+
+The client submits asynchronous streaming HTTP requests through the PDD proxy.
+
+It records:
+
+- Expected and actual request arrival timestamps.
+- Time to First Token (TTFT).
+- Time per Output Token (TPOT).
+- Job Completion Time (JCT).
+- Input and output token counts.
+- Request success or failure.
+- Total benchmark duration.
+
+The client validates stream completion, generated text, token usage information and expected output length.
+
+Incomplete or invalid responses must not be treated as successful requests.
+
+Results are analyzed using:
+
+`analysis/analyze_results.py`
+
+## 10. Performance Metrics
+
+The primary performance metric is TTFT.
+
+Secondary metrics include:
+
+- TPOT.
+- JCT.
+- Request throughput.
+- Output-token throughput.
+- Prefix-cache hit rates.
+- GPU memory utilization.
+- GPU utilization.
+- KV-cache transfer statistics.
+
+Report mean, P50, P95 and P99 latency where applicable.
+
+TPOT is estimated from the elapsed time between the first and last observed generated text chunks, divided by the number of output tokens minus one.
+
+Client-side streaming measurements may be affected by buffering and multiple tokens appearing within a single response chunk.
+
+Client TTFT includes routing, queueing, prefill computation, KV-cache transfer and decoder processing.
+
+GPU memory samples are device-wide measurements and must not be interpreted as exact peak tensor allocations.
+
+Separate profiling runs are required for detailed GPU computation and transient memory measurements.
+
+## 11. Offered Request Rate Calibration
+
+The sustainable reference request rate must be calibrated separately for WL1 and WL2 using B0 on the target hardware.
+
+The original paper's hardware-specific request rates must not be assumed to apply directly to NSCC.
+
+The proposed experimental load factors are:
+
+- 0.25 × reference QPS.
+- 0.5 × reference QPS.
+- 1 × reference QPS.
+- 2 × reference QPS.
+- 3 × reference QPS.
+- 4 × reference QPS.
+
+Calibration criteria, latency thresholds and observation windows must be defined before collecting final results.
+
+Once calibrated, the same workload-specific reference rates must be used across B0, E1, E2 and E3.
+
+Overloaded conditions must be reported separately from sustainable operating conditions.
+
+## 12. Experimental Procedure
+
+1. Verify the baseline revision and source integrity.
+2. Activate the NSCC execution environment.
+3. Verify the model and tokenizer revisions.
+4. Generate and validate WL1 and WL2.
+5. Verify dataset checksums.
+6. Start the prefill worker, decode worker and PDD proxy.
+7. Verify server health and actual NIXL transfers.
+8. Validate standalone and PDD generation correctness.
+9. Validate long-context and concurrent request feasibility.
+10. Confirm streaming response and token usage compatibility.
+11. Calibrate B0 request rates.
+12. Execute repeated performance experiments.
+13. Preserve raw results, logs and experimental metadata.
+
+Restart workers and proxy between independent experimental runs to prevent unintended cache carryover.
+
+Any warmup procedure must be explicitly documented and consistently applied across configurations.
+
+## 13. Correctness Requirements
+
+Before accepting performance results:
+
+- Confirm successful model loading on both GPUs.
+- Verify deterministic generation against standalone vLLM where appropriate.
+- Confirm actual NIXL KV-cache transfers.
+- Verify input and output token lengths.
+- Test repeated prefixes and concurrent requests.
+- Confirm that incomplete responses are rejected.
+- Record transfer failures and runtime errors.
+- Validate long-context requests without unexpected truncation.
+
+Successful HTTP responses alone are insufficient to establish PDD correctness.
+
+## 14. Experiment Reproducibility
+
+Each experiment should preserve:
+
+- Git revision and working-tree status.
+- Model and tokenizer revisions.
+- Python dependency versions.
+- GPU and CUDA environment.
+- Server configuration.
+- Dataset checksums.
+- Arrival schedule and random seed.
+- Prefill, decode and proxy logs.
+- Raw benchmark results.
+- GPU and worker metrics.
+- Experiment commands.
+
+Do not overwrite final experimental result directories.
+
+Report failed requests separately. Do not present latency measurements from successful requests alone as evidence that an overloaded configuration is sustainable.
+
+## 15. Current Validation Status
+
+Completed:
+
+- NSCC native vLLM installation.
+- Basic CUDA execution.
+- Two-GPU PDD smoke test using Qwen3-0.6B.
+- NIXL transfer verification for the smoke test.
+- WL1 and WL2 generation.
+- Dataset token-length validation.
+- Dataset checksum verification.
+- Asynchronous request replay.
+- Mock HTTP streaming tests.
+- Incomplete response detection tests.
+- Baseline source verification.
+
+Pending:
+
+- Final mock regression test confirmation.
+- Llama-3.1-8B PDD deployment.
+- Standalone versus PDD correctness validation.
+- GPU memory and concurrency validation.
+- Actual PDD benchmark-client compatibility.
+- Sustainable QPS calibration.
+- B0 performance experiments.
+- Hybrid Prefilling implementation.
+- JCT-aware Scheduling implementation.
+- Combined optimization evaluation.
+
+Local mock-server results are functional validation results and must not be reported as actual vLLM performance measurements.
+
+## 16. References
+
+- PrefillOnly paper: <https://arxiv.org/abs/2505.07203>
+- PrefillOnly artifact: <https://zenodo.org/records/16972909>
+- vLLM Prefill-Decode Disaggregation RFC: <https://github.com/vllm-project/vllm/issues/19038>

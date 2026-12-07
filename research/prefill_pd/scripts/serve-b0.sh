@@ -4,8 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 : "${MODEL:?Source completed b0 config first}"
 : "${BASELINE_COMMIT:?}"
 [[ $(uname -s) == Linux ]] || { echo 'Linux NVIDIA server required' >&2; exit 1; }
-[[ $(git rev-parse HEAD) == "$BASELINE_COMMIT" ]]
-git diff --quiet HEAD -- vllm tests examples requirements
+code=(vllm tests examples requirements csrc rust cmake
+      CMakeLists.txt setup.py pyproject.toml)
+git merge-base --is-ancestor "$BASELINE_COMMIT" HEAD
+git diff --quiet "$BASELINE_COMMIT" -- "${code[@]}"
+[[ -z $(git ls-files --others --exclude-standard -- "${code[@]}") ]]
 common=("$MODEL" --served-model-name b0 --tokenizer "$MODEL"
   --dtype "${DTYPE:?}" --max-model-len "${MAX_MODEL_LEN:?}"
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:?}"
