@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import os
 from collections import Counter
 from pathlib import Path
 from statistics import mean
 
 from transformers import AutoTokenizer
 
-MODEL = "meta-llama/Llama-3.1-8B"
+MODEL = os.environ.get("MODEL_PATH", "meta-llama/Llama-3.1-8B")
 MAX_MODEL_LEN = 65536
 OUTPUT_LEN = 128
 
 DATA_DIR = Path(__file__).resolve().parent / "generated"
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL)
+tokenizer = AutoTokenizer.from_pretrained(
+    MODEL,
+    local_files_only=True,
+)
 
 for name in ["wl1", "wl2"]:
     with open(DATA_DIR / f"{name}.json") as f:
