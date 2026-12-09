@@ -1,5 +1,13 @@
 # B0 QPS Calibration
 
+> **Status (2026-12-09):** This document records the exploratory,
+> latency-based calibration with 128 output tokens. Its results are retained
+> unchanged as diagnostic evidence. The primary B0 configuration now uses
+> **16 output tokens**. Reference QPS is now the mean saturated throughput,
+> measured with all-at-once submission over three seed-0 repetitions; see
+> [saturation.md](saturation.md). The acceptance criteria in §10 are not used
+> for reference QPS selection.
+
 ## 1. Objective
 
 The objective of calibration is to determine suitable reference request
@@ -38,7 +46,7 @@ without degrading time per output token (TPOT).
 | Prefix caching | Enabled |
 | Chunked prefill | Enabled |
 | Scheduling policy | FCFS |
-| Output length | 128 tokens |
+| Output length | 128 tokens (exploratory; primary is now 16) |
 | Server seed | 0 |
 | Logging level | INFO |
 

@@ -24,7 +24,7 @@ The workloads are adapted from the original PrefillOnly experimental artifact.
 | Maximum profile length | 17000 | 60000 |
 | Mean document length | 150 | 2 |
 | Random seed | 0 | 0 |
-| Proposed output length | 128 | 128 |
+| Primary output length | 16 | 16 |
 
 The WL2 configuration follows the released experimental artifact, which differs from the workload description in the paper.
 
@@ -33,8 +33,9 @@ The WL2 configuration follows the released experimental artifact, which differs 
 - Target model: Llama-3.1-8B.
 - Architecture: Prefill-Decode Disaggregation.
 - Proposed maximum context length: 65536 tokens.
-- Output length increased from 1 to 128 tokens to enable TPOT evaluation.
+- Output length increased from 1 to 16 tokens (primary) to enable TPOT evaluation; 128 tokens is retained for secondary sensitivity experiments.
 - User arrival timestamps are generated offline and replayed asynchronously.
+- Saturation calibration uses `--all-at-once`: every expected arrival is 0, in seeded user-grouped order.
 - The same datasets and arrival schedules are used across experimental configurations.
 - TTFT is the primary performance metric, while TPOT is monitored for degradation.
 
@@ -54,7 +55,7 @@ Generated datasets and benchmark outputs are excluded from Git.
 | `generate_wl1.sh` | Generate WL1 |
 | `generate_wl2.sh` | Generate WL2 |
 | `validate_dataset.py` | Validate token lengths and dataset structure |
-| `request_arrivals.py` | Generate reproducible arrival schedules |
+| `request_arrivals.py` | Generate reproducible timed (`--qps`) or all-at-once (`--all-at-once`) arrival schedules |
 | `async_replay.py` | Test asynchronous request timing |
 | `benchmark_pdd.py` | Execute HTTP benchmarks against PDD |
 | `mock_server.py` | Test benchmark functionality locally |

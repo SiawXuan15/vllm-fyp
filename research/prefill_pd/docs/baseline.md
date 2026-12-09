@@ -52,7 +52,8 @@ The model and tokenizer revisions must be recorded and frozen before performance
 | --- | --- | --- |
 | Maximum model length | 65536 |
 | Maximum batched tokens | 8192 |
-| Maximum sequences | 64 |
+| Prefill maximum sequences | 64 |
+| Decode maximum sequences | 64 |
 | GPU memory utilization | 0.90 |
 | Prefix caching | Enabled |
 | Existing chunked prefill | Enabled |
@@ -96,7 +97,7 @@ The primary workloads are adapted from the PrefillOnly experimental artifact.
 | Maximum user-history length | 17000 | 60000 |
 | Mean document length | 150 | 2 |
 | Dataset seed | 0 | 0 |
-| Proposed output length | 128 | 128 |
+| Primary output length | 16 | 16 |
 
 The WL2 generation parameters follow the released artifact.
 
@@ -104,7 +105,7 @@ WL1 provides repeated user prefixes and opportunities for prefix-cache reuse.
 
 WL2 provides long-context requests with limited intentional prefix sharing.
 
-The original one-token output configuration is adapted to a proposed 128-token output length to support decode-performance evaluation.
+The original one-token output configuration is adapted to a 16-token primary output length. That keeps the benchmark focused on the prefill path while still allowing TPOT estimation. 128-token generation is retained for secondary output-length sensitivity experiments. See `docs/saturation.md` §3 for the diagnostic evidence.
 
 The built-in vLLM synthetic benchmark remains available for supplementary testing but is not the primary experimental workload.
 
@@ -191,7 +192,7 @@ Separate profiling runs are required for detailed GPU computation and transient 
 
 ## 11. Offered Request Rate Calibration
 
-The sustainable reference request rate must be calibrated separately for WL1 and WL2 using B0 on the target hardware.
+The reference request rate is calibrated separately for WL1 and WL2 using B0 on the target hardware. It is the mean saturated throughput (successful requests / total duration including drain) under all-at-once submission, over three independent repetitions (rep1–rep3) that all use seed 0 and identical request order, with workers restarted per repetition. See `docs/saturation.md`.
 
 The original paper's hardware-specific request rates must not be assumed to apply directly to NSCC.
 
@@ -204,7 +205,7 @@ The proposed experimental load factors are:
 - 3 × reference QPS.
 - 4 × reference QPS.
 
-Calibration criteria, latency thresholds and observation windows must be defined before collecting final results.
+The earlier latency-threshold calibration (`docs/calibration.md`) is retained as diagnostic evidence only.
 
 Once calibrated, the same workload-specific reference rates must be used across B0, E1, E2 and E3.
 
@@ -288,7 +289,7 @@ Pending:
 - Standalone versus PDD correctness validation.
 - GPU memory and concurrency validation.
 - Actual PDD benchmark-client compatibility.
-- Sustainable QPS calibration.
+- B0 saturation throughput calibration (`scripts/saturate-b0.pbs`).
 - B0 performance experiments.
 - Hybrid Prefilling implementation.
 - JCT-aware Scheduling implementation.

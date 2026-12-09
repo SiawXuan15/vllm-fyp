@@ -24,6 +24,7 @@ async def send_request(session, request, arrival, start_time, args):
     }
 
     request_start = time.perf_counter()
+    trace_ctx = {}
     first_token_time = None
     last_token_time = None
     output_tokens = None
@@ -39,7 +40,9 @@ async def send_request(session, request, arrival, start_time, args):
     }
 
     try:
-        async with session.post(args.url, json=payload) as response:
+        async with session.post(
+            args.url, json=payload, trace_request_ctx=trace_ctx
+        ) as response:
             response.raise_for_status()
 
             async for line in response.content:
@@ -120,17 +123,32 @@ async def send_request(session, request, arrival, start_time, args):
 
         print(f"[FAILED] Request {arrival['request_index']}: {e}")
 
+    # Last request-body chunk handed to the transport (after connect).
+    if "request_sent" in trace_ctx:
+        result["request_sent"] = trace_ctx["request_sent"] - start_time
+
     return result
+
+
+async def on_request_chunk_sent(session, context, params):
+    # aiohttp calls this immediately before writing each body chunk; buffered
+    # headers are coalesced into the first write. Keep the last chunk.
+    context.trace_request_ctx["request_sent"] = time.perf_counter()
 
 
 async def run_benchmark(dataset, arrivals, args):
     timeout = aiohttp.ClientTimeout(total=3600)
-    connector = aiohttp.TCPConnector(limit=0)
+    # No client-side connection cap.
+    connector = aiohttp.TCPConnector(limit=0, limit_per_host=0)
+    trace = aiohttp.TraceConfig()
+    trace.on_request_chunk_sent.append(on_request_chunk_sent)
 
     async with aiohttp.ClientSession(
         timeout=timeout,
         connector=connector,
+        trace_configs=[trace],
     ) as session:
+        start_unix = time.time()
         start_time = time.perf_counter()
         tasks = []
 
@@ -158,7 +176,7 @@ async def run_benchmark(dataset, arrivals, args):
         results = await asyncio.gather(*tasks)
         duration = time.perf_counter() - start_time
 
-    return results, duration
+    return results, duration, start_unix
 
 
 def main():
@@ -187,7 +205,7 @@ def main():
     if args.limit is not None:
         arrivals = arrivals[: args.limit]
 
-    results, duration = asyncio.run(run_benchmark(dataset, arrivals, args))
+    results, duration, start_unix = asyncio.run(run_benchmark(dataset, arrivals, args))
 
     successful = sum(r["success"] for r in results)
 
@@ -197,6 +215,8 @@ def main():
         "successful_requests": successful,
         "failed_requests": len(results) - successful,
         "duration": duration,
+        "start_unix": start_unix,
+        "end_unix": start_unix + duration,
         "results": results,
     }
 

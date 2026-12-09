@@ -1,0 +1,77 @@
+#!/bin/bash
+#PBS -N b0-saturate
+#PBS -l select=1:ngpus=2
+#PBS -l walltime=03:00:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Six B0 saturation runs (WL1, WL2 x rep1-rep3, all seed 0) on one two-GPU
+# allocation. Prerequisite: create $HOME/fyp/saturation.env from
+# research/prefill_pd/configs/saturation.env.example. Then:
+#
+#   qsub $HOME/fyp/vllm-fyp/research/prefill_pd/scripts/saturate-b0.pbs
+#
+# calibration.env is intentionally not sourced: it sets OUTPUT_LEN=128 and
+# timed QPS lists. Override any path below with qsub -v NAME=VALUE.
+
+set -euo pipefail
+
+# PBS-assigned GPUs, captured before any setup script can change them.
+ASSIGNED_GPUS="${CUDA_VISIBLE_DEVICES:?PBS did not set CUDA_VISIBLE_DEVICES}"
+
+REPO_DIR="${REPO_DIR:-$HOME/fyp/vllm-fyp}"
+SITE_SETUP="${SITE_SETUP:-$HOME/fyp/activate-build.sh}"
+B0_ENV="${B0_ENV:-$HOME/fyp/b0.env}"
+SATURATION_ENV="${SATURATION_ENV:-$HOME/fyp/saturation.env}"
+
+set +u
+# shellcheck source=/dev/null
+source "$SITE_SETUP"
+set -u
+cd "$REPO_DIR"
+# shellcheck source=/dev/null
+source "$B0_ENV"
+# shellcheck source=/dev/null
+source "$SATURATION_ENV"
+: "${RESULTS_ROOT:?Set RESULTS_ROOT in $SATURATION_ENV}"
+
+IFS=, read -r -a assigned <<< "$ASSIGNED_GPUS"
+if (( ${#assigned[@]} != 2 )); then
+    echo "Expected 2 PBS-assigned GPUs, got: $ASSIGNED_GPUS" >&2
+    exit 1
+fi
+uuids=()
+for id in "${assigned[@]}"; do
+    if [[ $id == GPU-* ]]; then
+        uuids+=("$id")
+    else
+        uuids+=("$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "$id")")
+    fi
+done
+export PREFILL_GPU="${uuids[0]}" DECODE_GPU="${uuids[1]}"
+
+# Open-file limits: all-at-once submission needs ~1 socket per request in
+# each hop. Record the job's initial limits, raise soft to hard, enforce.
+export NOFILE_SOFT_AT_JOB_START NOFILE_HARD_AT_JOB_START
+NOFILE_SOFT_AT_JOB_START=$(ulimit -Sn)
+NOFILE_HARD_AT_JOB_START=$(ulimit -Hn)
+# Only ever raise: to the hard limit, or 65536 if the hard limit is unlimited.
+if [[ $NOFILE_SOFT_AT_JOB_START != unlimited ]]; then
+    target=$NOFILE_HARD_AT_JOB_START
+    [[ $target != unlimited ]] || target=65536
+    (( NOFILE_SOFT_AT_JOB_START >= target )) || ulimit -Sn "$target"
+fi
+echo "nofile at job start: soft=$NOFILE_SOFT_AT_JOB_START hard=$NOFILE_HARD_AT_JOB_START;" \
+    "now soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
+if [[ $(ulimit -Sn) != unlimited ]] && (( $(ulimit -Sn) < 4096 )); then
+    echo "Open-file limit $(ulimit -Sn) < 4096; refusing to start" >&2
+    exit 1
+fi
+
+echo "Job ${PBS_JOBID} on $(hostname); CUDA_VISIBLE_DEVICES=$ASSIGNED_GPUS"
+echo "prefill=$PREFILL_GPU decode=$DECODE_GPU"
+exec bash research/prefill_pd/scripts/saturate-b0.sh \
+    "$RESULTS_ROOT/b0-saturate-${PBS_JOBID}"
