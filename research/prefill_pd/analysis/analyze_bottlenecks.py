@@ -190,8 +190,8 @@ def main():
         raise ValueError("No completed conditions found")
     args.output.write_text(json.dumps(results, indent=2) + "\n")
     print(
-        "Condition | Role | GPU mean% | Waiting mean/max | "
-        "Running max | KV max% | Preemptions"
+        "Condition | Role | GPU mean% | Waiting mean | "
+        "Waiting max | Running max | KV max% | Preemptions"
     )
     for row in results:
         for role in ("prefill", "decode"):
