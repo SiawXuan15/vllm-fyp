@@ -155,6 +155,8 @@ inside PyTorch refers to the sole device exposed by PBS's visibility mask.
 All of the following occur only inside the job:
 
 1. Record E1/B0 revisions and status, the manifest and script snapshots.
+   Check that the manifest exists and that E1's build inputs still match the
+   pin (only the three E1 Python files may differ).
 2. From a neutral working directory (the result directory, so the current
    directory cannot shadow the installation), inspect B0 in a separate process
    with `PYTHONPATH` unset. Verify the installed version and record origins of
@@ -183,10 +185,11 @@ All of the following occur only inside the job:
    Run the real `LlamaMLP`, without pytest, checkpoints or downloads.
    `SiluAndMul` dispatches to `torch.ops._C.silu_and_mul`, which
    `_C_stable_libtorch` registers.
-6. Save numerical/projection/memory diagnostics in
-   `$HOME/fyp/e1-validation/$PBS_JOBID/result.json`. Combined stdout/stderr goes
-   to the normal PBS output file in the submission directory. Errors exit
-   nonzero; a B0 probe failure stops the job before `result.json` is written.
+6. Run the validation phases described under "Revised GPU validation" and
+   save them in `$HOME/fyp/e1-validation/$PBS_JOBID/result.json`. Combined
+   stdout/stderr goes to the normal PBS output file in the submission directory.
+   Errors exit nonzero; a B0 probe failure stops the job before `result.json`
+   is written.
 
 After explicit job-submission approval, the exact command would be:
 
@@ -201,65 +204,249 @@ editable installation remain unchanged. `PYTHONDONTWRITEBYTECODE=1` avoids writi
 bytecode into the shared environment. Worker/runtime caches are not baseline
 benchmark results and may be populated by normal imports/execution.
 
-## Standalone numerical contract and fixed tolerances
+## Validation history
 
-The test compares the unmodified-path MLP (chunk size zero) against a separately
-allocated chunked MLP with identical weights. It checks two shapes:
+### Job 26442269.pbs101: failed (first GPU run)
 
-| Hidden / intermediate size | Chunk size | Token counts |
+Exit status 1 after 2m18s on an NVIDIA A100-SXM4-40GB, torch 2.14.0+cu126.
+
+- The B0 import probe passed for all seven compiled extensions, with no import or
+  origin errors. E1 executed the real `LlamaMLP`. An optional `nixl_ep` import
+  warning was printed and was not the cause of the failure.
+- All six 64/128/16 cases passed. The 4096/14336 cases with 1, 4095 and 4096
+  tokens were bitwise identical to the unchunked path.
+- The 4097-token case failed the original elementwise criterion (`assert_close`,
+  `rtol=1e-2`, `atol=1e-3`, at line 204 of the validator then in use):
+    - Projection sizes were correct: reference `[4097]`, chunked `[4096, 1]`.
+    - 598 of 16,781,312 elements failed and 2,673 differed.
+    - Max absolute difference 0.009765625 at index (4096, 1068). Greatest
+    relative difference 69.0, at index (4096, 665).
+    - Whole-tensor NRMSE was 7.30e-5, against a reference RMS of 0.597.
+- The 8192 and 8209 cases never ran.
+- Measured incremental peaks:
+
+  | Shape | Tokens | Reference (bytes) | Chunked (bytes) |
+  | --- | --- | --- | --- |
+  | 64/128 | 17 | 13,312 | 14,848 |
+  | 64/128 | 32 | 24,576 | 16,384 |
+  | 64/128 | 49 | 37,888 | 18,944 |
+  | 4096/14336 | 4097 | 352,407,552 | 385,884,160 |
+
+This failure stands as recorded; it is not reinterpreted as a pass. The original
+elementwise statistics are still computed and reported (report-only) on every rerun.
+
+### Correction to the original tolerance derivation
+
+The earlier justification said that a flipped gate/up intermediate value "stays
+well below one output ulp". That was wrong. Each output sums 14336 weighted
+BF16-rounded intermediates, so the error is *additive*: it scales with the
+output RMS, not with each element's own value. For outputs near zero the
+relative difference is unbounded (69.0 observed), and `atol=1e-3` is below the
+error the BF16 pipeline itself produces. In a CPU simulation, even the
+FP32-accumulating path differs from an unrounded float64 MLP by up to about
+0.006 at outputs with |ref| < 0.01. The elementwise criterion could therefore
+fail on behaviour that is not an E1 defect, and it no longer gates.
+
+### Working hypothesis (not confirmed on the A100)
+
+The remainder chunk is a 1-row GEMM. cuBLAS may choose a split-K kernel for it,
+and PyTorch's default `allow_bf16_reduced_precision_reduction=True` permits
+split-K partial sums to be reduced in BF16. vLLM itself disables this setting
+where FP32 split-K sums matter (`vllm/models/flint/ops/linear.py`) and in
+batch-invariant mode (`vllm/model_executor/determinism/batch_invariant.py`).
+
+A CPU simulation (`R = 32` rows, seeded weights as in the validator) is
+consistent with this:
+
+- **FP32 split-K, only the summation order changed:** about 1% of outputs differ
+  and none fail the original criterion.
+- **Split-K with BF16-rounded partial sums:** 67–70% of outputs differ, 17–19%
+  fail, and the per-row NRMSE is 0.005–0.0056.
+- **Observed remainder row (GPU):** about 65% differ, 14.6% fail, and the per-row
+  NRMSE is about 0.0047 (derived as 7.30e-5 × √4097).
+
+This is a simulation, not evidence about the A100. Until the diagnostic below
+confirms it, E1's numerical behaviour is not established as correct.
+
+## Revised GPU validation (prepared, not yet run)
+
+### Cases and inputs
+
+| Hidden / intermediate | Chunk C | Token counts |
 | --- | --- | --- |
-| 64 / 128 | 16 | 1, 15, 16, 17, 32, 49 |
-| 4096 / 14336 | 4096 | 1, 4095, 4096, 4097, 8192, 8209 |
+| 64 / 128 | 16 | 1, 15, 16, 17, 32, 33, 49 |
+| 4096 / 14336 | 4096 | 1, 4095, 4096, 4097, 8192, 8193, 8209 |
 
-The latter uses Llama-3.1-8B MLP dimensions, but seeded synthetic weights, not
-checkpoint weights. Gate/up and down weights use standard deviations
-`1/sqrt(hidden)` and `1/sqrt(intermediate)` respectively, with unit-normal inputs.
-This keeps the test scale controlled as dimensions change. Seed is fixed at zero.
+The added `2C+1` case isolates a one-token remainder after two full chunks.
+Weights are seeded synthetic values (standard deviations `1/sqrt(hidden)` and
+`1/sqrt(intermediate)`), not checkpoint weights. Inputs are unit-normal, from a
+generator seeded by the token count. Each shape runs three independent phases per
+case: memory, then correctness, then stage diagnostics.
 
-Before execution, acceptance is fixed as follows:
+### Gating thresholds (fixed before the GPU rerun)
 
-- Both reference projections (gate/up and down) see the entire token count in
-  one call.
-- Both chunked projections must see the exact expected list of chunk sizes.
-  This catches a fallback that returns correct numbers without chunking.
-- Shape, dtype, device, contiguity, finite values and input preservation are
-  checked. The output's storage must differ from both the input's and the
-  reference output's. Output must not retain an autograd graph.
-- Inputs and outputs for the unchanged single-call path require exact equality.
-- For multiple chunks, every element must satisfy
-  `abs(actual-reference) <= 0.001 + 0.01 * abs(reference)`.
-- RMS error divided by reference RMS must be at most `2/256 = 0.0078125`.
-- Max absolute error and the number of mismatched elements are recorded.
+The validator reports each gate under `gates` and lists failed gates under
+`failures`. "Region" means the rows in complete chunks (`full_chunks`) or the
+rows in the final partial chunk (`remainder`), evaluated separately.
 
-Justification. Chunking changes only the GEMM M dimension; each output row's
-reduction is the same mathematical dot product, but cuBLAS may choose a different
-tile/split-K algorithm per M, changing FP32 accumulation order. That perturbation
-is far below BF16 resolution, so its visible effect is mostly a final rounding
-flip of one BF16 ulp. BF16 has 8 significand bits, so one ulp at value `v` is at
-most `2^-7 |v| ≈ 0.0078 |v|`; the 1% relative term therefore admits any single
-final-rounding flip at any magnitude, but not a two-ulp disagreement just above
-a power of two. An intermediate gate/up flip is averaged over the 14336-term down
-projection and stays well below one output ulp. With the chosen weight scaling,
-outputs have RMS of about 0.6 (confirmed by the CPU smoke run below), so the
-`0.001` absolute floor (about 0.17% of output RMS) only matters for outputs near
-zero, where relative error is meaningless. The RMS limit equals the largest
-relative ulp: it is reached only if essentially every element flips, which
-guards against systematic drift. These are prespecified engineering
-acceptance thresholds for this controlled test, not a universal forward-error
-bound for arbitrary weights or a proof of model-level equivalence. GEMM shape
-changes can alter intermediate rounding. The thresholds above (`RTOL=1e-2`,
-`ATOL=1e-3`, `NRMSE_LIMIT=2/256`, exact equality for single-call cases) are
-fixed in `validate-e1-mlp.py` before any GPU execution. A failure must be
-investigated, never silenced by changing them after seeing results. The existing pytest
-thresholds remain unchanged.
+| Gate | Rule | Justification |
+| --- | --- | --- |
+| Projection sizes | Reference: one call of N rows; chunked: exactly the chunk list | Detects a fallback that is numerically right but never chunks |
+| Layout, storage, input | Shape, dtype, device, contiguity, no autograd graph; output storage distinct from input and reference output; input unchanged bitwise | E1's output contract |
+| Finite values | Reference, chunked and float64 outputs all finite | NaN/Inf would make every comparison meaningless |
+| Tokens ≤ C | Chunked output bitwise equal to the reference | Both paths run identical kernels on identical inputs; never relaxed |
+| Reference repeatability | Two runs of the unmodified MLP on all N rows, and on each chunk alone, are bitwise equal | Precondition for the same-size control; a failure fails validation and makes that control not evaluable, rather than relaxing it |
+| Same-size control | Each chunk of E1's output bitwise equals the unmodified MLP run on that chunk alone | E1 = unmodified vLLM applied per chunk; exact, no tolerance |
+| Region NRMSE vs unchunked | `rms(chunked − unchunked) / rms(unchunked) ≤ 2/256` | The original prespecified limit, now applied per region so the remainder is not diluted by full-chunk rows |
+| Region error ratio vs float64 | `rms(chunked − R64) ≤ 2 · max(rms(unchunked − R64), 2^-12 · rms(R64))` | See below |
 
-Each shape is warmed on both paths before recording synchronized incremental
-peak allocated bytes. The reference output remains live during the chunked
-measurement but is included in its pre-measurement baseline. These measurements
-are layer diagnostics, not full-model activation peaks, KV capacity or performance
-benchmarks. Allocator history/workspaces can affect them; memory savings are
-reported rather than asserted. Input/output/reference buffers are released
-between cases. No per-chunk synchronization or cache-clearing shortcut is added.
+`R64` is the MLP computed in float64 from the same BF16 inputs and weights,
+with no intermediate rounding.
+
+**Error-ratio justification.** FlashAttention's tests (`tests/test_flash_attn.py`,
+Dao-AILab/flash-attention `main`, checked 2026-12-09) assert, under the comment
+"Check that FlashAttention's numerical error is at most twice the numerical
+error of a Pytorch implementation":
+
+```python
+assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item()
+```
+
+There, `out_ref` is an upcast FP32 reference and `out_pt` is a low-precision
+PyTorch baseline (`upcast=False, reorder_ops=True`). The same verbatim pattern
+appears for `attn` and `dqkv`. In our adaptation, `R64` plays `out_ref` and the
+unmodified vLLM MLP plays `out_pt`. Unlike FlashAttention, the gate uses RMS
+error rather than maximum absolute error. The maximum of thousands of
+near-zero-dominated errors is an extreme-value statistic: the CPU simulation
+reached a 1.88× max-abs ratio while the RMS ratio stayed at 1.30–1.45×. So the
+max-abs ratio is reported, not gated. Other FlashAttention variants (factors 3
+and 5, additive constants) were seen only in a tool-generated summary, were not
+verified, and are not cited.
+
+**Denominator handling.** Rounding every output once to BF16 already gives a
+relative RMS error of about ulp/√12 ≈ 1.6e-3 (≈ 2^-9.3). So `rms(unchunked − R64)`
+should stay well above the floor `2^-12 · rms(R64)`, which is about 6.5× smaller.
+The CPU simulation's unchunked error was 3.5e-3, about 14× the floor. If the
+unchunked error is at or below the floor, the floor is used and
+`error_ratio_denominator_floored` is recorded. If `R64` and the
+unchunked output are both exactly zero, the gate passes only if the chunked
+error is also exactly zero. The same exact-zero rule applies to the NRMSE gate
+when the unchunked RMS is zero. Non-finite metrics fail.
+
+vLLM's own BF16 practice supports moving away from tight elementwise checks:
+`tests/kernels/allclose_default.py` uses BF16 `rtol=1.6e-2, atol=1e-3`, and
+`tests/kernels/quantization/test_rdna3_w4a16.py` gates BF16 on relative L2
+error (`_REL_L2_TOL = 1e-2`). The `2/256` NRMSE limit is stricter than that.
+
+These thresholds are fixed in `validate-e1-mlp.py` before the rerun. A failure
+must be investigated, never silenced by changing them after seeing results.
+The existing pytest thresholds are unchanged.
+
+### Report-only diagnostics
+
+- **Original criterion:** the `assert_close(rtol=1e-2, atol=1e-3)` statistics,
+  whole-tensor and per region: failing and nonidentical counts, maximum absolute
+  and relative differences, and their indices.
+- **Per-region error detail:** max ulp distance between chunked and unchunked,
+  maximum absolute error of each path against `R64` and their ratio, and a
+  near-zero bucket (|R64| < 0.02 · RMS) with each path's maximum absolute error.
+- **Stage diagnostics** for every case with more than C tokens, under each
+  reduction setting below:
+    - gate/up: one call on all rows vs per-chunk calls, and each vs float64 rounded
+    to BF16 (nonidentical count and max ulp per region);
+    - activation: elementwise invariance (bitwise check that per-chunk calls equal
+    one call), and activation of chunked vs full gate/up;
+    - down projection on *identical* inputs: per-chunk vs all rows, and each vs
+    float64 rounded to BF16;
+    - full MLP chunked vs unchunked;
+    - the cuBLAS kernel names (via `torch.profiler`) for gate/up on all rows, on
+    one full chunk and on the remainder.
+- A diagnostic that cannot complete is recorded as a failure, because the
+  evidence it was meant to provide is then missing.
+
+### Isolating the reduction mechanism
+
+PyTorch 2.14 accepts `(allow_reduced_precision, allow_splitk)`. The PyTorch
+notes (2.15 docs, "Reduced Precision Reduction in BF16 GEMMs") state the BF16
+default is `True`, that `(False, False)` disables both reduced-precision and
+split-K reductions, and that `(True, False)` is not supported "because reduced
+precision reductions require split-k". The local torch 2.14 build agrees: it
+rejects `(True, False)` and accepts the other states.
+
+The diagnostic runs three settings:
+
+| Setting | Flags | Purpose |
+| --- | --- | --- |
+| `production_default` | unchanged, `(True, True)` | Reproduces B0 serving |
+| `fp32_reduction_split_k_allowed` | `(False, True)` | Removes BF16 reductions, keeps split-K |
+| `fp32_reduction_split_k_disallowed` | `(False, False)` | Removes split-K |
+
+The first two settings isolate reduced-precision reduction, and the last two
+isolate split-K itself. A reduced-precision reduction without split-K cannot
+be tested, because PyTorch does not support it.
+
+**Limitation.** The default BLAS backend is cuBLAS, not cuBLASLt. The locally
+available torch 2.14 headers show how these flags map to cuBLASLt reduction-scheme
+masks, but not how the cuBLAS path applies `allow_splitk`. The PyTorch notes do
+not distinguish the two libraries. The recorded kernel names are therefore the
+evidence. If the kernels for a setting are unchanged, that setting's effect on
+the cuBLAS path is unconfirmed, and the combined result does not isolate the
+exact mechanism.
+
+The settings are diagnostic only. They are changed inside a context manager
+that always restores them and fails fatally if it cannot. The report records the
+flags at the start and end, and validation fails unless they match. Production
+settings, and the correctness and memory phases, always use the unchanged B0
+defaults (`VLLM_BATCH_INVARIANT=0`). The E1 MLP implementation is unchanged.
+It will change only if the diagnostic shows an actual implementation defect.
+
+### Failure collection
+
+- Each phase of each case runs separately. A recoverable exception (including an
+  out-of-memory error) is recorded with its traceback under `errors`, the phase
+  is marked failed, and the run continues.
+- A CUDA error (`torch.AcceleratorError`, or a message naming a CUDA/cuBLAS
+  failure, illegal memory access, device-side assert or launch failure) is
+  fatal. It stops all GPU work, the CUDA context is not used again, and
+  distributed cleanup is skipped.
+- `result.json` is saved after every case, before cleanup, and at exit. The
+  overall status is `passed` only if there are no import failures and no case
+  failures and the precision flags were restored. Otherwise the job exits 1.
+
+### Memory: theoretical predictions (separate from measurements)
+
+One MLP call's incremental peak (input excluded) is the activation (N·I) plus
+the larger of gate/up (N·2I) and the down output (N·H), in BF16 with
+allocations rounded up to 512 bytes. The chunked path adds its preallocated
+output (N·H) and peaks at one full chunk. Predictions are stored as
+`memory_predicted_bytes`; measurements, which never gate, as
+`memory_measured_bytes`.
+
+| Shape | Tokens | Predicted reference | Predicted chunked |
+| --- | --- | --- | --- |
+| 64/128 | 17 | 13,312 | 14,848 |
+| 64/128 | 32 | 24,576 | 16,384 |
+| 64/128 | 49 | 37,888 | 18,944 |
+| 4096/14336 | 4097 | 352,407,552 | 385,884,160 |
+| 4096/14336 | 8192 | 704,643,072 | 419,430,400 |
+| 4096/14336 | 8193 | 704,729,088 | 419,438,592 |
+| 4096/14336 | 8209 | 706,105,344 | 419,569,664 |
+
+The formula was derived after job 26442269 and reproduces its four measured
+values exactly, so those four are not an independent confirmation. The 8192,
+8193 and 8209 predictions are untested. Chunking reduces this layer's peak only
+when N > C · 3I / (3I − H) ≈ 4527 tokens at C = 4096. These are layer-level
+figures, not full-model activation peaks, KV capacity or performance results.
+
+### Running a new validator commit on NSCC
+
+The existing E1 clone, its copied artifacts and `e1-artifacts.paths` are reused.
+Do not rerun `deploy-e1-artifacts.sh` (it refuses an existing manifest) and do
+not recopy the extensions. Checkout keeps the untracked/ignored artifacts in
+place. Inside the allocation, `validate-e1-mlp.pbs` re-checks that the manifest
+exists, that E1's non-Python build inputs equal the pin, and that E1's `vllm/`
+differs from it only in the three E1 files. It then re-hashes every artifact
+against B0 as before.
 
 ## Local pre-submission checks (not GPU results)
 
@@ -273,12 +460,26 @@ On the MacBook, with the local B0 venv's CPU PyTorch 2.14 and
   exactly the seven extensions plus `_version.py`, skipped `__pycache__` and
   untracked non-artifacts, refused a rerun, and refused an unexpected E1
   `vllm/` change.
-- `check_shape` from `validate-e1-mlp.py` ran against the real E1 `LlamaMLP`
-  on CPU in BF16. A scratch harness replaced `"cuda"` with `"cpu"`, stubbed the
-  allocator statistics, used native custom ops and disabled dynamo. All 12
-  cases (64/128/16 and 512/1024/128) passed every assertion, with exact expected
-  chunk sizes and zero error. The 4096/14336 shape, CUDA kernels, NCCL, memory
-  measurement and extension imports were not exercised.
+- The first validator's `check_shape` ran against the real E1 `LlamaMLP` on
+  CPU in BF16 (12 cases, 64/128/16 and 512/1024/128) and passed. The GPU later
+  failed at 4097 tokens (job 26442269), so this CPU pass says nothing about
+  shape-dependent cuBLAS behaviour.
+- The revised validator's `run_shape` ran on CPU against the real E1 `LlamaMLP`.
+  The scratch harness set the device to CPU, stubbed allocator statistics, used
+  native custom ops and disabled dynamo.
+    - All 14 cases (64/128/16 and 512/1024/128, seven token counts each) passed
+    every gate, with error ratio 1.0 and all three diagnostic settings recorded.
+    - The BF16 reduction flags were restored to `(True, True)`.
+    - Kernel names were "profiler unavailable" on CPU, as expected.
+- Injected faults:
+    - **Corrupted chunked rows:** failed the same-size control, the regional NRMSE
+    and the error-ratio gates, attributed to the correct region.
+    - **Recoverable exception in one phase:** recorded, and later cases still ran.
+    - **`torch.AcceleratorError`:** stopped the run at that case.
+    - **All-zero reference and outputs:** passed only with zero chunked error.
+    Adding 1e-3 to the chunked output failed every regional gate.
+- Not exercised locally: CUDA kernels, cuBLAS reduction settings, the profiler,
+  NCCL, memory measurement and the 4096/14336 shape.
 - Unresolved: after all 12 cases passed, the CPU process crashed with exit code
   139 (segmentation fault) inside `cleanup_dist_env_and_memory`, in the native
   `at::accelerator::emptyHostCache` frame. The cause was not investigated. It
@@ -288,6 +489,8 @@ On the MacBook, with the local B0 venv's CPU PyTorch 2.14 and
   every case passed. `result.json` is therefore also written just before
   cleanup (status still `failed`); a crash during cleanup leaves that partial
   report with all recorded cases, while a clean exit rewrites it as `passed`.
+  The revised validator's CPU harness calls `run_shape` directly and never
+  calls this cleanup, so the crash was not re-tested; it remains unresolved.
 - `evaluate_imports` was exercised with synthetic probe records: an identical
   B0/E1 FA3 failure is a limitation; E1-only or differing FA3 failures,
   any required-extension failure and any foreign origin are failures.

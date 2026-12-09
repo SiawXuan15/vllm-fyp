@@ -4,11 +4,16 @@
 
 ``--probe-root DIR`` only records import origins (used for the unchanged B0
 installation). Without it, the script checks E1 origins against that B0 record,
-artifact hashes and the real ``LlamaMLP`` against the disabled path, and fails
-if any check fails.
+artifact hashes and the real ``LlamaMLP`` in three independent phases per shape:
+memory (measured, never gating), correctness (gating) and stage diagnostics
+(report-only, including diagnostic-only cuBLAS reduction settings). Every
+recoverable case failure is recorded and the run continues; a fatal CUDA error
+stops all GPU work. Any gating failure exits with status 1.
 """
 
 import argparse
+import contextlib
+import gc
 import hashlib
 import importlib
 import importlib.metadata
@@ -20,11 +25,38 @@ import tempfile
 import traceback
 from pathlib import Path
 
-# Fixed before execution; see e1-hybrid-prefilling.md. One BF16 ulp at |v| is
-# at most 2**-7 * |v| < RTOL * |v|; ATOL bounds pre-rounding drift near zero.
-RTOL = 1e-2
-ATOL = 1e-3
-NRMSE_LIMIT = 2 / 256
+# Gating thresholds, fixed before the GPU rerun that follows job 26442269.
+# Justifications: research/prefill_pd/docs/e1-hybrid-prefilling.md.
+# Chunked vs unchunked relative RMS difference, per region (original value).
+CHUNK_NRMSE_LIMIT = 2 / 256
+# Chunked error vs float64 at most twice the unchunked error, per region
+# (adapted from FlashAttention's "at most twice the PyTorch error" test).
+ERROR_RATIO_LIMIT = 2.0
+# Floor for the ratio denominator, as a fraction of the float64 reference RMS.
+ERROR_FLOOR_FRACTION = 2.0**-12
+# Report-only: the original elementwise criterion that failed in job 26442269.
+LEGACY_RTOL = 1e-2
+LEGACY_ATOL = 1e-3
+# Report-only near-zero bucket: |float64 reference| below this fraction of RMS.
+NEAR_ZERO_FRACTION = 0.02
+# Diagnostic-only (allow_reduced_precision, allow_splitk) for BF16 cuBLAS GEMMs.
+# None keeps the production default; (True, False) is rejected by PyTorch.
+REDUCTION_SETTINGS = (
+    ("production_default", None),
+    ("fp32_reduction_split_k_allowed", (False, True)),
+    ("fp32_reduction_split_k_disallowed", (False, False)),
+)
+SHAPES = ((64, 128, 16), (4096, 14336, 4096))
+ALLOCATOR_BLOCK_BYTES = 512
+FLOAT64_ROW_BLOCK = 2048
+DEVICE = "cuda"
+FATAL_CUDA_MARKERS = (
+    "CUDA error",
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "CUBLAS_STATUS",
+)
 EXPECTED_VERSION = "0.1.dev23683+g9f38dece8.d20261125"
 REQUIRED_EXTENSIONS = (
     "vllm.cumem_allocator",
@@ -43,7 +75,10 @@ SOURCES = (
     "vllm.config.vllm",
     "vllm.model_executor.models.llama",
 )
-SHAPES = ((64, 128, 16), (4096, 14336, 4096))
+
+
+class FatalCudaError(RuntimeError):
+    """A CUDA error after which the context must not be used again."""
 
 
 def probe_imports(root: Path) -> dict:
@@ -102,13 +137,231 @@ def verify_artifacts(root: Path, base: Path) -> dict:
     return manifest
 
 
-def record_sizes(module, sizes):
-    return module.register_forward_pre_hook(
-        lambda layer, args: sizes.append(args[0].shape[0])
+# ---------------------------------------------------------------- helpers
+
+
+def token_counts(chunk_size: int) -> tuple[int, ...]:
+    c = chunk_size
+    return (1, c - 1, c, c + 1, 2 * c, 2 * c + 1, 2 * c + 17)
+
+
+def chunk_bounds(tokens: int, chunk_size: int) -> list[tuple[int, int]]:
+    return [
+        (start, min(start + chunk_size, tokens))
+        for start in range(0, tokens, chunk_size)
+    ]
+
+
+def row_regions(tokens: int, chunk_size: int) -> dict[str, tuple[int, int]]:
+    """Rows in complete chunks and rows in the final partial chunk."""
+    full_end = tokens // chunk_size * chunk_size
+    regions = {}
+    if full_end:
+        regions["full_chunks"] = (0, full_end)
+    if full_end < tokens:
+        regions["remainder"] = (full_end, tokens)
+    return regions
+
+
+def gate(record: dict, name: str, passed: bool, **detail) -> None:
+    record["gates"][name] = dict(passed=bool(passed), **detail)
+    if not passed:
+        record["failures"].append(name)
+
+
+def bitwise_equal(a, b) -> bool:
+    import torch
+
+    return a.shape == b.shape and torch.equal(
+        a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
     )
 
 
-def check_shape(hidden, intermediate, chunk_size, results):
+def rms(t) -> float:
+    return t.double().square().mean().sqrt().item()
+
+
+def max_ulp_distance(a, b) -> int:
+    """Largest distance between BF16 tensors in units in the last place."""
+    import torch
+
+    def ordered(t):
+        bits = t.contiguous().view(torch.int16).to(torch.int32)
+        return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+    return int((ordered(a) - ordered(b)).abs().max().item())
+
+
+def legacy_stats(actual, expected) -> dict:
+    """Statistics of the original assert_close(rtol=1e-2, atol=1e-3) check."""
+    import torch
+
+    a, e = actual.double(), expected.double()
+    diff = (a - e).abs()
+    failing = diff > LEGACY_ATOL + LEGACY_RTOL * e.abs()
+    rel = torch.where(diff == 0, torch.zeros_like(diff), diff / e.abs())
+    shape = tuple(diff.shape)
+    return dict(
+        rtol=LEGACY_RTOL,
+        atol=LEGACY_ATOL,
+        passed=not bool(failing.any()),
+        failing_elements=int(failing.sum()),
+        nonidentical_elements=int((diff != 0).sum()),
+        total_elements=diff.numel(),
+        max_abs_diff=diff.max().item(),
+        max_abs_index=[int(i) for i in torch.unravel_index(diff.argmax(), shape)],
+        max_rel_diff=rel.max().item(),
+        max_rel_index=[int(i) for i in torch.unravel_index(rel.argmax(), shape)],
+    )
+
+
+def float64_linear(x, weight64):
+    """``x @ weight.T`` in float64, in row blocks to bound memory."""
+    import torch
+
+    out = torch.empty(
+        x.shape[0], weight64.shape[0], dtype=torch.float64, device=x.device
+    )
+    for start in range(0, x.shape[0], FLOAT64_ROW_BLOCK):
+        end = start + FLOAT64_ROW_BLOCK
+        out[start:end] = x[start:end].double() @ weight64.T
+    return out
+
+
+def float64_mlp(x, gate_up64, down64):
+    """The MLP in float64 from the same BF16 inputs and weights, unrounded."""
+    import torch
+    import torch.nn.functional as F
+
+    intermediate = down64.shape[1]
+    out = torch.empty(x.shape, dtype=torch.float64, device=x.device)
+    for start in range(0, x.shape[0], FLOAT64_ROW_BLOCK):
+        end = start + FLOAT64_ROW_BLOCK
+        gate_up = x[start:end].double() @ gate_up64.T
+        hidden = F.silu(gate_up[:, :intermediate]) * gate_up[:, intermediate:]
+        out[start:end] = hidden @ down64.T
+    return out
+
+
+def predicted_peaks(tokens, hidden, intermediate, chunk_size, elem=2) -> dict:
+    """Theoretical incremental peak bytes of one MLP call (input excluded).
+
+    One call holds gate_up (2I) and then activation (I) together; the down
+    output (H) is allocated after gate_up is released. The chunked path adds
+    its preallocated output (H) for all tokens. Allocations round up to
+    ALLOCATOR_BLOCK_BYTES.
+    """
+
+    def size(rows, cols, rounded):
+        n = rows * cols * elem
+        if rounded:
+            n = -(-n // ALLOCATOR_BLOCK_BYTES) * ALLOCATOR_BLOCK_BYTES
+        return n
+
+    def call_peak(rows, rounded):
+        gate_up = size(rows, 2 * intermediate, rounded)
+        act = size(rows, intermediate, rounded)
+        down = size(rows, hidden, rounded)
+        return act + max(gate_up, down)
+
+    result = {}
+    for rounded in (False, True):
+        reference = call_peak(tokens, rounded)
+        chunked = reference
+        if 0 < chunk_size < tokens:
+            chunked = size(tokens, hidden, rounded) + call_peak(chunk_size, rounded)
+        key = "allocator_rounded" if rounded else "unrounded"
+        result[key] = dict(reference=reference, chunked=chunked)
+    return result
+
+
+def is_fatal(error: BaseException) -> bool:
+    import torch
+
+    if isinstance(error, torch.OutOfMemoryError):
+        return False
+    if isinstance(error, getattr(torch, "AcceleratorError", ())):
+        return True
+    return any(marker in str(error) for marker in FATAL_CUDA_MARKERS)
+
+
+@contextlib.contextmanager
+def recoverable(record: dict, name: str):
+    """Record a recoverable failure and continue; escalate fatal CUDA errors."""
+    import torch
+
+    try:
+        yield
+    except FatalCudaError:
+        raise
+    except Exception as e:
+        record.setdefault("errors", []).append(
+            dict(phase=name, error=traceback.format_exc())
+        )
+        record["failures"].append(f"{name}_error")
+        if is_fatal(e):
+            record["fatal"] = True
+            raise FatalCudaError(f"{name}: {e!r}") from e
+        gc.collect()
+        if isinstance(e, torch.OutOfMemoryError):
+            torch.accelerator.empty_cache()
+
+
+def bf16_reduction_flags() -> tuple[bool, bool]:
+    import torch
+
+    matmul = torch.backends.cuda.matmul
+    return (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+
+
+@contextlib.contextmanager
+def diagnostic_bf16_reduction(setting):
+    """Temporarily change the BF16 reduction setting; always restore it."""
+    import torch
+
+    saved = bf16_reduction_flags()
+    if setting is not None:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = setting
+    try:
+        yield bf16_reduction_flags()
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = saved
+        if bf16_reduction_flags() != saved:
+            raise FatalCudaError(f"could not restore BF16 reduction flags {saved}")
+
+
+def cuda_kernel_names(fn) -> list[str] | str:
+    import torch
+    from torch.profiler import ProfilerActivity, profile
+
+    try:
+        fn()
+        torch.accelerator.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.accelerator.synchronize()
+        return sorted(
+            {
+                event.name
+                for event in prof.events()
+                if event.device_type == torch.autograd.DeviceType.CUDA
+            }
+        )
+    except FatalCudaError:
+        raise
+    except Exception as e:
+        if is_fatal(e):
+            raise
+        return f"profiler unavailable: {e!r}"
+
+
+# ---------------------------------------------------------------- phases
+
+
+def build_modules(hidden, intermediate, chunk_size):
     import torch
 
     from vllm.model_executor.models.llama import LlamaMLP
@@ -116,7 +369,7 @@ def check_shape(hidden, intermediate, chunk_size, results):
 
     assert "hybrid_prefill_chunk_size" in inspect.signature(LlamaMLP).parameters
     torch.manual_seed(0)
-    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
         reference = LlamaMLP(hidden, intermediate, "silu")
         chunked = LlamaMLP(
             hidden, intermediate, "silu", hybrid_prefill_chunk_size=chunk_size
@@ -126,90 +379,341 @@ def check_shape(hidden, intermediate, chunk_size, results):
         chunked.load_state_dict(reference.state_dict())
     assert reference.hybrid_prefill_chunk_size == 0
     assert chunked.hybrid_prefill_chunk_size == chunk_size
+    return reference, chunked
 
-    for tokens in (
-        1,
-        chunk_size - 1,
-        chunk_size,
-        chunk_size + 1,
-        2 * chunk_size,
-        2 * chunk_size + 17,
-    ):
-        x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
-        saved = x.clone()
-        # Warm both shapes before recording allocator peaks or projection sizes.
-        reference(x)
-        chunked(x)
+
+def make_input(tokens, hidden):
+    import torch
+
+    generator = torch.Generator(device=DEVICE).manual_seed(tokens)
+    return torch.randn(
+        tokens,
+        hidden,
+        device=DEVICE,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+
+
+def measure_memory(record, reference, chunked, x) -> None:
+    """Warmed, hook-free incremental peaks; outputs released between calls."""
+    import torch
+
+    def incremental_peak(module):
         torch.accelerator.synchronize()
-        torch.testing.assert_close(x, saved, rtol=0, atol=0)
-        sizes = {key: [] for key in ("ref_gate", "ref_down", "gate", "down")}
-        handles = [
-            record_sizes(reference.gate_up_proj, sizes["ref_gate"]),
-            record_sizes(reference.down_proj, sizes["ref_down"]),
-            record_sizes(chunked.gate_up_proj, sizes["gate"]),
-            record_sizes(chunked.down_proj, sizes["down"]),
-        ]
-        try:
-            before = torch.accelerator.memory_allocated()
-            torch.accelerator.reset_peak_memory_stats()
-            expected = reference(x)
-            torch.accelerator.synchronize()
-            reference_peak = torch.accelerator.max_memory_allocated() - before
-            torch.testing.assert_close(x, saved, rtol=0, atol=0)
-            before = torch.accelerator.memory_allocated()
-            torch.accelerator.reset_peak_memory_stats()
-            actual = chunked(x)
-            torch.accelerator.synchronize()
-            chunked_peak = torch.accelerator.max_memory_allocated() - before
-        finally:
-            for handle in handles:
-                handle.remove()
+        before = torch.accelerator.memory_allocated()
+        torch.accelerator.reset_peak_memory_stats()
+        out = module(x)
+        torch.accelerator.synchronize()
+        peak = torch.accelerator.max_memory_allocated() - before
+        del out
+        return peak
 
-        error = actual.float() - expected.float()
-        rms = expected.float().square().mean().sqrt().item()
-        nrmse = error.square().mean().sqrt().item() / max(rms, 1e-12)
-        record = dict(
+    # Warm both paths (cuBLAS workspaces/heuristics) before measuring.
+    reference(x)
+    chunked(x)
+    record["memory_measured_bytes"] = dict(
+        reference=incremental_peak(reference), chunked=incremental_peak(chunked)
+    )
+
+
+def record_sizes(module, sizes):
+    return module.register_forward_pre_hook(
+        lambda layer, args: sizes.append(args[0].shape[0])
+    )
+
+
+def check_correctness(record, reference, chunked, x, chunk_size, weights64):
+    import torch
+
+    tokens = x.shape[0]
+    saved = x.clone()
+    sizes: dict[str, list[int]] = {
+        key: [] for key in ("ref_gate", "ref_down", "gate", "down")
+    }
+    handles = [
+        record_sizes(reference.gate_up_proj, sizes["ref_gate"]),
+        record_sizes(reference.down_proj, sizes["ref_down"]),
+        record_sizes(chunked.gate_up_proj, sizes["gate"]),
+        record_sizes(chunked.down_proj, sizes["down"]),
+    ]
+    try:
+        expected = reference(x)
+        actual = chunked(x)
+    finally:
+        for handle in handles:
+            handle.remove()
+    torch.accelerator.synchronize()
+    record["projection_sizes"] = sizes
+
+    expected_sizes = [end - start for start, end in chunk_bounds(tokens, chunk_size)]
+    gate(
+        record,
+        "reference_single_call",
+        sizes["ref_gate"] == sizes["ref_down"] == [tokens],
+    )
+    gate(
+        record,
+        "chunked_projection_sizes",
+        sizes["gate"] == sizes["down"] == expected_sizes,
+        expected=expected_sizes,
+    )
+    gate(
+        record,
+        "output_layout",
+        actual.shape == x.shape
+        and actual.dtype == x.dtype
+        and actual.device == x.device
+        and actual.is_contiguous()
+        and not actual.requires_grad,
+    )
+    gate(
+        record,
+        "independent_output_storage",
+        actual.untyped_storage().data_ptr()
+        not in (x.untyped_storage().data_ptr(), expected.untyped_storage().data_ptr()),
+    )
+    gate(record, "input_preserved", bitwise_equal(x, saved))
+    gate(
+        record,
+        "finite_outputs",
+        bool(torch.isfinite(expected).all() and torch.isfinite(actual).all()),
+    )
+    record["legacy_assert_close_whole_tensor"] = legacy_stats(actual, expected)
+
+    if tokens <= chunk_size:
+        # Both paths make one identical call: exact equality, never relaxed.
+        gate(record, "below_threshold_bitwise_equal", bitwise_equal(actual, expected))
+        return
+
+    # Same-size control: each chunk must equal the unmodified MLP run on that
+    # chunk alone. Exactness first requires the reference to be repeatable.
+    bounds = chunk_bounds(tokens, chunk_size)
+    deterministic = bitwise_equal(reference(x), expected)
+    controls = []
+    for start, end in bounds:
+        control = reference(x[start:end])
+        deterministic &= bitwise_equal(reference(x[start:end]), control)
+        controls.append(bitwise_equal(actual[start:end], control))
+    gate(record, "reference_repeat_bitwise_deterministic", deterministic)
+    gate(
+        record,
+        "same_size_control_bitwise_equal",
+        deterministic and all(controls),
+        per_chunk=controls,
+        evaluable=deterministic,
+    )
+
+    exact = float64_mlp(x, *weights64)
+    gate(record, "finite_float64_reference", bool(torch.isfinite(exact).all()))
+    record["regions"] = {}
+    for region, (start, end) in row_regions(tokens, chunk_size).items():
+        metrics = record["regions"][region] = dict(rows=[start, end])
+        a, e, r = actual[start:end], expected[start:end], exact[start:end]
+        reference_rms = rms(r)
+
+        # Chunked vs unchunked relative RMS difference.
+        diff_rms = rms(a.double() - e.double())
+        unchunked_rms = rms(e)
+        if unchunked_rms > 0.0:
+            nrmse = diff_rms / unchunked_rms
+            passed = nrmse <= CHUNK_NRMSE_LIMIT
+        else:
+            nrmse, passed = None, diff_rms == 0.0
+        metrics["chunked_vs_unchunked_nrmse"] = nrmse
+        gate(
+            record,
+            f"{region}_chunked_vs_unchunked_nrmse",
+            passed and math.isfinite(diff_rms),
+            value=nrmse,
+            limit=CHUNK_NRMSE_LIMIT,
+        )
+
+        # Error of each path against float64, and their ratio.
+        chunked_error = rms(a.double() - r)
+        unchunked_error = rms(e.double() - r)
+        floor = ERROR_FLOOR_FRACTION * reference_rms
+        floored = not unchunked_error > floor
+        denominator = max(unchunked_error, floor)
+        finite = all(
+            math.isfinite(v) for v in (chunked_error, unchunked_error, reference_rms)
+        )
+        if denominator > 0.0:
+            ratio = chunked_error / denominator
+            passed = ratio <= ERROR_RATIO_LIMIT
+        else:
+            # Reference and unchunked output are both exactly zero.
+            ratio, passed = None, chunked_error == 0.0
+        metrics.update(
+            float64_reference_rms=reference_rms,
+            chunked_error_rms=chunked_error,
+            unchunked_error_rms=unchunked_error,
+            chunked_error_nrmse=chunked_error / reference_rms
+            if reference_rms
+            else None,
+            unchunked_error_nrmse=unchunked_error / reference_rms
+            if reference_rms
+            else None,
+            error_ratio=ratio,
+            error_ratio_denominator_floored=floored,
+        )
+        gate(
+            record,
+            f"{region}_error_ratio_vs_float64",
+            passed and finite,
+            value=ratio,
+            limit=ERROR_RATIO_LIMIT,
+            denominator_floored=floored,
+        )
+
+        # Report-only diagnostics.
+        chunked_abs = (a.double() - r).abs()
+        unchunked_abs = (e.double() - r).abs()
+        max_abs_unchunked = unchunked_abs.max().item()
+        near = r.abs() < NEAR_ZERO_FRACTION * reference_rms
+        metrics.update(
+            legacy_assert_close=legacy_stats(a, e),
+            max_ulp_chunked_vs_unchunked=max_ulp_distance(a, e),
+            chunked_max_abs_error=chunked_abs.max().item(),
+            unchunked_max_abs_error=max_abs_unchunked,
+            max_abs_error_ratio=chunked_abs.max().item() / max_abs_unchunked
+            if max_abs_unchunked > 0
+            else None,
+            near_zero=dict(
+                threshold=NEAR_ZERO_FRACTION * reference_rms,
+                elements=int(near.sum()),
+                chunked_max_abs_error=chunked_abs[near].max().item()
+                if near.any()
+                else None,
+                unchunked_max_abs_error=unchunked_abs[near].max().item()
+                if near.any()
+                else None,
+            ),
+        )
+    del expected, actual, exact, saved
+
+
+def stage_diagnostics(record, reference, chunked, x, chunk_size, weights64):
+    """Report-only per-stage comparison under each BF16 reduction setting."""
+    import torch
+
+    gate_up64, down64 = weights64
+    tokens = x.shape[0]
+    bounds = chunk_bounds(tokens, chunk_size)
+    regions = row_regions(tokens, chunk_size)
+    remainder = regions.get("remainder")
+    gate_up_correct = float64_linear(x, gate_up64).to(torch.bfloat16)
+
+    def per_chunk(fn, inp):
+        return torch.cat([fn(inp[start:end]) for start, end in bounds])
+
+    def compare(a, b):
+        return {
+            region: dict(
+                nonidentical=int((a[s:e] != b[s:e]).sum()),
+                max_ulp=max_ulp_distance(a[s:e], b[s:e]),
+            )
+            for region, (s, e) in regions.items()
+        }
+
+    def gate_up(t):
+        return reference.gate_up_proj(t)[0]
+
+    def down(t):
+        return reference.down_proj(t)[0]
+
+    tail = None if remainder is None else x[remainder[0] : remainder[1]]
+    results = record["stage_diagnostics"] = {}
+    for name, setting in REDUCTION_SETTINGS:
+        entry: dict = {}
+        with (
+            recoverable(record, f"diagnostic_{name}"),
+            diagnostic_bf16_reduction(setting) as flags,
+        ):
+            entry["flags_in_effect"] = list(flags)
+            gate_up_full = gate_up(x)
+            gate_up_chunks = per_chunk(gate_up, x)
+            act_full = reference.act_fn(gate_up_full)
+            act_chunks = reference.act_fn(gate_up_chunks)
+            down_full = down(act_full)
+            down_same_input = per_chunk(down, act_full)
+            down_correct = float64_linear(act_full, down64).to(torch.bfloat16)
+            mlp_unchunked = reference(x)
+            mlp_chunked = chunked(x)
+            torch.accelerator.synchronize()
+            entry.update(
+                gate_up_chunked_vs_full=compare(gate_up_chunks, gate_up_full),
+                gate_up_full_vs_rounded_float64=compare(gate_up_full, gate_up_correct),
+                gate_up_chunked_vs_rounded_float64=compare(
+                    gate_up_chunks, gate_up_correct
+                ),
+                activation_elementwise_invariant=bitwise_equal(
+                    per_chunk(reference.act_fn, gate_up_full), act_full
+                ),
+                activation_chunked_vs_full=compare(act_chunks, act_full),
+                down_same_input_chunked_vs_full=compare(down_same_input, down_full),
+                down_full_vs_rounded_float64=compare(down_full, down_correct),
+                down_chunked_vs_rounded_float64=compare(down_same_input, down_correct),
+                mlp_chunked_vs_unchunked=compare(mlp_chunked, mlp_unchunked),
+                mlp_legacy_assert_close={
+                    region: legacy_stats(mlp_chunked[s:e], mlp_unchunked[s:e])
+                    for region, (s, e) in regions.items()
+                },
+            )
+            del gate_up_full, gate_up_chunks, act_full, act_chunks
+            del down_full, down_same_input, down_correct
+            del mlp_unchunked, mlp_chunked
+            kernels = {
+                "gate_up_all_rows": cuda_kernel_names(lambda: gate_up(x)),
+                "gate_up_one_full_chunk": cuda_kernel_names(
+                    lambda: gate_up(x[:chunk_size])
+                ),
+            }
+            if tail is not None:
+                kernels["gate_up_remainder"] = cuda_kernel_names(lambda: gate_up(tail))
+            entry["cuda_kernels"] = kernels
+        results[name] = entry
+    del gate_up_correct
+
+
+def run_shape(report, hidden, intermediate, chunk_size, save_report) -> None:
+    import torch
+
+    reference, chunked = build_modules(hidden, intermediate, chunk_size)
+    weights64 = (
+        reference.gate_up_proj.weight.double(),
+        reference.down_proj.weight.double(),
+    )
+    for tokens in token_counts(chunk_size):
+        record: dict = dict(
             hidden=hidden,
             intermediate=intermediate,
             tokens=tokens,
             chunk_size=chunk_size,
-            projection_sizes=sizes,
-            max_abs_error=error.abs().max().item(),
-            mismatched_elements=int((error != 0).sum().item()),
-            reference_rms=rms,
-            nrmse=nrmse,
-            reference_incremental_peak_bytes=reference_peak,
-            chunked_incremental_peak_bytes=chunked_peak,
+            gates={},
+            failures=[],
+            memory_predicted_bytes=predicted_peaks(
+                tokens, hidden, intermediate, chunk_size
+            ),
         )
-        results.append(record)
-        print(json.dumps(record), flush=True)
-
-        expected_sizes = [
-            min(chunk_size, tokens - start) for start in range(0, tokens, chunk_size)
-        ]
-        assert sizes["ref_gate"] == sizes["ref_down"] == [tokens], record
-        assert sizes["gate"] == sizes["down"] == expected_sizes, record
-        assert actual.shape == x.shape and actual.dtype == x.dtype
-        assert actual.device == x.device and actual.is_contiguous()
-        x_storage = x.untyped_storage().data_ptr()
-        assert actual.untyped_storage().data_ptr() not in (
-            x_storage,
-            expected.untyped_storage().data_ptr(),
-        )
-        assert not actual.requires_grad
-        torch.testing.assert_close(x, saved, rtol=0, atol=0)
-        assert torch.isfinite(expected).all() and torch.isfinite(actual).all()
-        # A single call on both paths runs identical kernels: require bit equality.
-        exact = tokens <= chunk_size
-        torch.testing.assert_close(
-            actual, expected, rtol=0 if exact else RTOL, atol=0 if exact else ATOL
-        )
-        assert nrmse <= NRMSE_LIMIT, record
-        # Both modules are reused, so release outputs before the next case.
-        del x, saved, expected, actual, error
+        report["cases"].append(record)
+        x = make_input(tokens, hidden)
+        # Phases are independent: memory first, before any diagnostic tensor.
+        with recoverable(record, "memory"):
+            measure_memory(record, reference, chunked, x)
+        with recoverable(record, "correctness"):
+            check_correctness(record, reference, chunked, x, chunk_size, weights64)
+        if tokens > chunk_size:
+            stage_diagnostics(record, reference, chunked, x, chunk_size, weights64)
+        del x
+        gc.collect()
+        torch.accelerator.synchronize()
+        print(json.dumps(record, default=str), flush=True)
+        save_report()
+    del reference, chunked, weights64
 
 
-def run_layer_checks(report, save_report):
+def run_layer_checks(report, save_report) -> None:
     import torch
 
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -226,6 +730,8 @@ def run_layer_checks(report, save_report):
 
     report["torch_version"] = torch.__version__
     report["cuda_version"] = torch.version.cuda
+    report["preferred_blas_library"] = str(torch.backends.cuda.preferred_blas_library())
+    report["bf16_reduction_flags_initial"] = list(bf16_reduction_flags())
     assert torch.cuda.is_available() and torch.accelerator.device_count() == 1
     # Index 0 is the sole logical device within PBS's visibility mask.
     torch.accelerator.set_device_index(0)
@@ -238,6 +744,7 @@ def run_layer_checks(report, save_report):
             custom_ops=["all"],
         )
     )
+    fatal = False
     with set_current_vllm_config(config), tempfile.TemporaryDirectory() as tmp:
         try:
             init_distributed_environment(
@@ -250,11 +757,17 @@ def run_layer_checks(report, save_report):
             initialize_model_parallel(1, 1)
             with torch.inference_mode():
                 for shape in SHAPES:
-                    check_shape(*shape, report["cases"])
+                    run_shape(report, *shape, save_report)
+        except FatalCudaError:
+            # The CUDA context may be corrupted: no further GPU work, no cleanup.
+            fatal = True
+            raise
         finally:
+            report["bf16_reduction_flags_final"] = list(bf16_reduction_flags())
             # Keep recorded cases even if native cleanup crashes the process.
             save_report()
-            cleanup_dist_env_and_memory()
+            if not fatal:
+                cleanup_dist_env_and_memory()
 
 
 def main():
@@ -282,14 +795,25 @@ def main():
         status="failed",
         job_id=os.environ["PBS_JOBID"],
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
-        rtol=RTOL,
-        atol=ATOL,
-        nrmse_limit=NRMSE_LIMIT,
+        thresholds=dict(
+            gating=dict(
+                chunk_nrmse_limit=CHUNK_NRMSE_LIMIT,
+                error_ratio_limit=ERROR_RATIO_LIMIT,
+                error_floor_fraction=ERROR_FLOOR_FRACTION,
+                exact="bitwise for chunk size 0 / tokens <= chunk, same-size "
+                "control and reference repeatability",
+            ),
+            report_only=dict(
+                legacy_rtol=LEGACY_RTOL,
+                legacy_atol=LEGACY_ATOL,
+                near_zero_fraction=NEAR_ZERO_FRACTION,
+            ),
+        ),
         cases=[],
     )
 
     def save_report():
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        args.output.write_text(json.dumps(report, indent=2, default=str) + "\n")
 
     try:
         assert args.b0_imports is not None, "--b0-imports is required"
@@ -301,7 +825,18 @@ def main():
         report["import_failures"] = failures
         report["artifact_sha256"] = verify_artifacts(root, base)
         run_layer_checks(report, save_report)
+        assert (
+            report["bf16_reduction_flags_final"]
+            == report["bf16_reduction_flags_initial"]
+        ), "production BF16 reduction flags were not restored"
+        failed_cases = [
+            f"{c['hidden']}/{c['tokens']}: {c['failures']}"
+            for c in report["cases"]
+            if c["failures"]
+        ]
+        report["failed_cases"] = failed_cases
         assert not failures, failures
+        assert not failed_cases, failed_cases
         report["status"] = "passed"
     except Exception:
         report["error"] = traceback.format_exc()

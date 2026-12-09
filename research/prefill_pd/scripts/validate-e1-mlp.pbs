@@ -39,6 +39,17 @@ git -C "$E1_REPO" diff > "$result_dir/changes.patch"
 git -C "$E1_REPO" status --short > "$result_dir/status.txt"
 git -C "$B0_REPO" rev-parse HEAD > "$result_dir/b0-commit.txt"
 git -C "$B0_REPO" status --short > "$result_dir/b0-status.txt"
+
+# A later validator commit reuses the artifacts already copied by
+# deploy-e1-artifacts.sh; confirm they still match the checked-out E1 source.
+PIN=b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0
+test -s "$E1_REPO/e1-artifacts.paths"
+git -C "$E1_REPO" diff --quiet "$PIN" -- csrc cmake rust requirements \
+  CMakeLists.txt setup.py pyproject.toml
+changed=$(git -C "$E1_REPO" diff --name-only "$PIN" -- vllm)
+allowed=$'vllm/config/vllm.py\nvllm/envs.py\nvllm/model_executor/models/llama.py'
+[[ "$changed" == "$allowed" ]] || { echo "Unexpected E1 vllm changes" >&2; exit 1; }
+
 cp "$validator" "$E1_REPO/research/prefill_pd/scripts/validate-e1-mlp.pbs" \
   "$E1_REPO/e1-artifacts.paths" "$result_dir/"
 
