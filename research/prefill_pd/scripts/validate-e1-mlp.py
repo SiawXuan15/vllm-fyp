@@ -46,6 +46,11 @@ REDUCTION_SETTINGS = (
     ("fp32_reduction_split_k_allowed", (False, True)),
     ("fp32_reduction_split_k_disallowed", (False, False)),
 )
+SPLIT_K_DISALLOWED = (False, False)
+UNSUPPORTED_SPLIT_K_MESSAGE = (
+    "torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction"
+    "(..., allow_splitk=False) requires the cuBLASLt backend"
+)
 SHAPES = ((64, 128, 16), (4096, 14336, 4096))
 ALLOCATOR_BLOCK_BYTES = 512
 FLOAT64_ROW_BLOCK = 2048
@@ -273,6 +278,19 @@ def predicted_peaks(tokens, hidden, intermediate, chunk_size, elem=2) -> dict:
         key = "allocator_rounded" if rounded else "unrounded"
         result[key] = dict(reference=reference, chunked=chunked)
     return result
+
+
+def is_unsupported_split_k_disable(error: BaseException, setting) -> bool:
+    """The exact error PyTorch raises for allow_splitk=False on the cuBLAS backend.
+
+    Observed verbatim in job 26443446 (PyTorch names the FP16 flag even when the
+    BF16 flag is set). Anything else, including any CUDA error, is not matched.
+    """
+    return (
+        setting == SPLIT_K_DISALLOWED
+        and type(error) is RuntimeError
+        and str(error).splitlines()[:1] == [UNSUPPORTED_SPLIT_K_MESSAGE]
+    )
 
 
 def is_fatal(error: BaseException) -> bool:
@@ -623,57 +641,66 @@ def stage_diagnostics(record, reference, chunked, x, chunk_size, weights64):
         return reference.down_proj(t)[0]
 
     tail = None if remainder is None else x[remainder[0] : remainder[1]]
+
+    def run_setting(entry: dict) -> None:
+        gate_up_full = gate_up(x)
+        gate_up_chunks = per_chunk(gate_up, x)
+        act_full = reference.act_fn(gate_up_full)
+        act_chunks = reference.act_fn(gate_up_chunks)
+        down_full = down(act_full)
+        down_same_input = per_chunk(down, act_full)
+        down_correct = float64_linear(act_full, down64).to(torch.bfloat16)
+        mlp_unchunked = reference(x)
+        mlp_chunked = chunked(x)
+        torch.accelerator.synchronize()
+        entry.update(
+            gate_up_chunked_vs_full=compare(gate_up_chunks, gate_up_full),
+            gate_up_full_vs_rounded_float64=compare(gate_up_full, gate_up_correct),
+            gate_up_chunked_vs_rounded_float64=compare(gate_up_chunks, gate_up_correct),
+            activation_elementwise_invariant=bitwise_equal(
+                per_chunk(reference.act_fn, gate_up_full), act_full
+            ),
+            activation_chunked_vs_full=compare(act_chunks, act_full),
+            down_same_input_chunked_vs_full=compare(down_same_input, down_full),
+            down_full_vs_rounded_float64=compare(down_full, down_correct),
+            down_chunked_vs_rounded_float64=compare(down_same_input, down_correct),
+            mlp_chunked_vs_unchunked=compare(mlp_chunked, mlp_unchunked),
+            mlp_legacy_assert_close={
+                region: legacy_stats(mlp_chunked[s:e], mlp_unchunked[s:e])
+                for region, (s, e) in regions.items()
+            },
+        )
+        del gate_up_full, gate_up_chunks, act_full, act_chunks
+        del down_full, down_same_input, down_correct
+        del mlp_unchunked, mlp_chunked
+        kernels = {
+            "gate_up_all_rows": cuda_kernel_names(lambda: gate_up(x)),
+            "gate_up_one_full_chunk": cuda_kernel_names(
+                lambda: gate_up(x[:chunk_size])
+            ),
+        }
+        if tail is not None:
+            kernels["gate_up_remainder"] = cuda_kernel_names(lambda: gate_up(tail))
+        entry["cuda_kernels"] = kernels
+
     results = record["stage_diagnostics"] = {}
     for name, setting in REDUCTION_SETTINGS:
-        entry: dict = {}
-        with (
-            recoverable(record, f"diagnostic_{name}"),
-            diagnostic_bf16_reduction(setting) as flags,
-        ):
-            entry["flags_in_effect"] = list(flags)
-            gate_up_full = gate_up(x)
-            gate_up_chunks = per_chunk(gate_up, x)
-            act_full = reference.act_fn(gate_up_full)
-            act_chunks = reference.act_fn(gate_up_chunks)
-            down_full = down(act_full)
-            down_same_input = per_chunk(down, act_full)
-            down_correct = float64_linear(act_full, down64).to(torch.bfloat16)
-            mlp_unchunked = reference(x)
-            mlp_chunked = chunked(x)
-            torch.accelerator.synchronize()
-            entry.update(
-                gate_up_chunked_vs_full=compare(gate_up_chunks, gate_up_full),
-                gate_up_full_vs_rounded_float64=compare(gate_up_full, gate_up_correct),
-                gate_up_chunked_vs_rounded_float64=compare(
-                    gate_up_chunks, gate_up_correct
-                ),
-                activation_elementwise_invariant=bitwise_equal(
-                    per_chunk(reference.act_fn, gate_up_full), act_full
-                ),
-                activation_chunked_vs_full=compare(act_chunks, act_full),
-                down_same_input_chunked_vs_full=compare(down_same_input, down_full),
-                down_full_vs_rounded_float64=compare(down_full, down_correct),
-                down_chunked_vs_rounded_float64=compare(down_same_input, down_correct),
-                mlp_chunked_vs_unchunked=compare(mlp_chunked, mlp_unchunked),
-                mlp_legacy_assert_close={
-                    region: legacy_stats(mlp_chunked[s:e], mlp_unchunked[s:e])
-                    for region, (s, e) in regions.items()
-                },
-            )
-            del gate_up_full, gate_up_chunks, act_full, act_chunks
-            del down_full, down_same_input, down_correct
-            del mlp_unchunked, mlp_chunked
-            kernels = {
-                "gate_up_all_rows": cuda_kernel_names(lambda: gate_up(x)),
-                "gate_up_one_full_chunk": cuda_kernel_names(
-                    lambda: gate_up(x[:chunk_size])
-                ),
-            }
-            if tail is not None:
-                kernels["gate_up_remainder"] = cuda_kernel_names(lambda: gate_up(tail))
-            entry["cuda_kernels"] = kernels
+        entry: dict = dict(status="error")
+        with recoverable(record, f"diagnostic_{name}"):
+            try:
+                with diagnostic_bf16_reduction(setting) as flags:
+                    entry["flags_in_effect"] = list(flags)
+                    run_setting(entry)
+                entry["status"] = "completed"
+            except RuntimeError as e:
+                if not is_unsupported_split_k_disable(e, setting):
+                    raise
+                # Optional diagnostic the default cuBLAS backend cannot run.
+                entry.update(
+                    status="unsupported_optional", reason=str(e).splitlines()[0]
+                )
+                record["unsupported_optional_diagnostics"].append(name)
         results[name] = entry
-    del gate_up_correct
 
 
 def run_shape(report, hidden, intermediate, chunk_size, save_report) -> None:
@@ -692,6 +719,7 @@ def run_shape(report, hidden, intermediate, chunk_size, save_report) -> None:
             chunk_size=chunk_size,
             gates={},
             failures=[],
+            unsupported_optional_diagnostics=[],
             memory_predicted_bytes=predicted_peaks(
                 tokens, hidden, intermediate, chunk_size
             ),
@@ -835,6 +863,12 @@ def main():
             if c["failures"]
         ]
         report["failed_cases"] = failed_cases
+        # Recorded, never counted as passed or failed evidence.
+        report["unsupported_optional_diagnostics"] = [
+            f"{c['hidden']}/{c['tokens']}: {c['unsupported_optional_diagnostics']}"
+            for c in report["cases"]
+            if c["unsupported_optional_diagnostics"]
+        ]
         assert not failures, failures
         assert not failed_cases, failed_cases
         report["status"] = "passed"

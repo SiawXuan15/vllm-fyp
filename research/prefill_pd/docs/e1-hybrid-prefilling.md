@@ -235,6 +235,71 @@ Exit status 1 after 2m18s on an NVIDIA A100-SXM4-40GB, torch 2.14.0+cu126.
 This failure stands as recorded; it is not reinterpreted as a pass. The original
 elementwise statistics are still computed and reported (report-only) on every rerun.
 
+### Job 26443446.pbs101: failed at job level (revised validator, commit 2c69387)
+
+The job exited with status 1. Its validation status is **failed**, because the
+validator counted every diagnostic error as a case failure. Recorded results:
+
+- **Mandatory gates:** all 14 cases (64/128/16 and 4096/14336/4096, seven token
+  counts each) passed every mandatory numerical correctness gate.
+- **Precision flags:** the BF16 reduction flags were `(True, True)` at the start
+  and at the end.
+- **Only recorded failures:** the eight `fp32_reduction_split_k_disallowed`
+  diagnostic runs, one per case with more than C tokens. Each raised:
+
+  ```text
+  RuntimeError: torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction(..., allow_splitk=False) requires the cuBLASLt backend
+  ```
+
+  The message names the FP16 flag although the BF16 flag was set; this is
+  PyTorch's wording. So `(False, False)` cannot run on the default cuBLAS
+  backend.
+- **Measured incremental peaks**, 4096/14336, C = 4096 (all equal to the
+  predictions):
+
+  | Tokens | Reference (bytes) | E1 (bytes) |
+  | --- | --- | --- |
+  | 4097 | 352,407,552 | 385,884,160 |
+  | 8192 | 704,643,072 | 419,430,400 |
+  | 8193 | 704,729,088 | 419,438,592 |
+  | 8209 | 706,105,344 | 419,569,664 |
+
+  The 8192, 8193 and 8209 values were predicted before this job, so this is
+  their first confirmation. At 8192 tokens the layer's incremental peak falls
+  by 40.5%. At 4097 tokens E1 uses 9.5% more, because one full chunk plus the
+  preallocated output exceeds the unchunked peak just above C.
+- **Stage diagnostics at 4097 tokens**, remainder row, production default
+  `(True, True)` vs `fp32_reduction_split_k_allowed` `(False, True)`:
+
+  | Comparison | Production | FP32 reduction |
+  | --- | --- | --- |
+  | Gate/up, chunked vs full: nonidentical elements | 10,136 | 67 |
+  | Gate/up, chunked vs full: max ulp | 29,883 | 16 |
+  | Down projection on identical inputs: nonidentical elements | 24 | 24 |
+  | Final MLP: nonidentical elements | 2,784 | 668 |
+  | Final MLP: max ulp | 30,179 | 104 |
+
+  All full-chunk rows were identical under both settings.
+
+**Interpretation.** Removing reduced-precision reduction shrinks the remainder
+row's discrepancy by more than an order of magnitude. This strongly supports
+reduced-precision (BF16) reduction as the main source of the variation. It does
+**not** independently establish the split-K mechanism:
+
+- the split-K-disabled setting could not run;
+- under `(False, True)` the remainder still differs (67 gate/up elements and
+  24 down-projection elements on identical inputs), so 1-row and N-row GEMMs
+  differ even with FP32 reduction.
+
+Two notes on reading the max-ulp figures:
+
+- The metric is the ordered-integer distance between BF16 bit patterns. For
+  values of opposite sign, that distance is the sum of their two magnitudes in
+  ulps, so a figure near 30,000 indicates a value near zero that changed sign,
+  not a large numerical error. It is report-only.
+- The mandatory gates use RMS-based regional criteria, the same-size bitwise
+  control, and exact equality at or below the chunk size.
+
 ### Correction to the original tolerance derivation
 
 The earlier justification said that a flipped gate/up intermediate value "stays
@@ -247,7 +312,7 @@ FP32-accumulating path differs from an unrounded float64 MLP by up to about
 0.006 at outputs with |ref| < 0.01. The elementwise criterion could therefore
 fail on behaviour that is not an E1 defect, and it no longer gates.
 
-### Working hypothesis (not confirmed on the A100)
+### Working hypothesis (split-K mechanism not confirmed)
 
 The remainder chunk is a 1-row GEMM. cuBLAS may choose a split-K kernel for it,
 and PyTorch's default `allow_bf16_reduced_precision_reduction=True` permits
@@ -265,10 +330,14 @@ consistent with this:
 - **Observed remainder row (GPU):** about 65% differ, 14.6% fail, and the per-row
   NRMSE is about 0.0047 (derived as 7.30e-5 × √4097).
 
-This is a simulation, not evidence about the A100. Until the diagnostic below
-confirms it, E1's numerical behaviour is not established as correct.
+This simulation is not evidence about the A100. Job 26443446 later measured,
+on the A100, that removing reduced-precision reduction reduces the remainder
+discrepancy from 10,136 to 67 gate/up elements and from 2,784 to 668 final
+outputs. That strongly supports reduced-precision reduction as the main cause.
+The exact split-K mechanism remains unconfirmed, because `(False, False)` is
+unsupported on the default cuBLAS backend.
 
-## Revised GPU validation (prepared, not yet run)
+## Revised GPU validation
 
 ### Cases and inputs
 
@@ -362,7 +431,9 @@ The existing pytest thresholds are unchanged.
     - the cuBLAS kernel names (via `torch.profiler`) for gate/up on all rows, on
     one full chunk and on the remainder.
 - A diagnostic that cannot complete is recorded as a failure, because the
-  evidence it was meant to provide is then missing.
+  evidence it was meant to provide is then missing. The single exception is the
+  exactly matched unsupported `(False, False)` condition described under
+  "Isolating the reduction mechanism".
 
 ### Isolating the reduction mechanism
 
@@ -382,8 +453,27 @@ The diagnostic runs three settings:
 | `fp32_reduction_split_k_disallowed` | `(False, False)` | Removes split-K |
 
 The first two settings isolate reduced-precision reduction, and the last two
-isolate split-K itself. A reduced-precision reduction without split-K cannot
-be tested, because PyTorch does not support it.
+were intended to isolate split-K itself. A reduced-precision reduction without
+split-K cannot be tested, because PyTorch does not support it.
+
+**`(False, False)` is unsupported on the default backend.** Job 26443446 showed
+that it raises the `RuntimeError` quoted above on the cuBLAS backend. The
+validator now classifies a diagnostic error as an *unsupported optional
+diagnostic* only if all of the following hold:
+
+- the setting is `(False, False)`;
+- the exception's type is exactly `RuntimeError` (not a subclass such as an
+  out-of-memory or CUDA error);
+- the first line of its message equals that exact text.
+
+Such a run is recorded as `status: "unsupported_optional"`, with the reason,
+under `unsupported_optional_diagnostics` per case and in the report. It is
+neither a failure nor evidence. Every other diagnostic exception remains a
+recorded failure, and CUDA errors remain fatal.
+
+Isolating split-K would need a diagnostic-only run on the cuBLASLt backend
+(`torch.backends.cuda.preferred_blas_library("cublaslt")`). That changes the
+GEMM library itself and is not implemented.
 
 **Limitation.** The default BLAS backend is cuBLAS, not cuBLASLt. The locally
 available torch 2.14 headers show how these flags map to cuBLASLt reduction-scheme
@@ -478,6 +568,16 @@ On the MacBook, with the local B0 venv's CPU PyTorch 2.14 and
     - **`torch.AcceleratorError`:** stopped the run at that case.
     - **All-zero reference and outputs:** passed only with zero chunked error.
     Adding 1e-3 to the chunked output failed every regional gate.
+- After job 26443446, unsupported-diagnostic handling was tested on CPU by
+  injecting errors into the real diagnostic loop:
+    - **Classified unsupported optional:** the exact message under
+    `(False, False)`, including when a C++ trace line follows it. Nothing was
+    counted as a failure.
+    - **Still failures:** the same message under `(False, True)`, a different
+    `RuntimeError` message, the message with extra text on its first line, an
+    out-of-memory error carrying the message, and a `ValueError` carrying it.
+    - **Fatal stop:** a `torch.AcceleratorError` carrying the message.
+    - The flags ended at `(True, True)` in every case.
 - Not exercised locally: CUDA kernels, cuBLAS reduction settings, the profiler,
   NCCL, memory measurement and the 4096/14336 shape.
 - Unresolved: after all 12 cases passed, the CPU process crashed with exit code
