@@ -300,6 +300,20 @@ Two notes on reading the max-ulp figures:
 - The mandatory gates use RMS-based regional criteria, the same-size bitwise
   control, and exact equality at or below the chunk size.
 
+### Job 26443597.pbs101: passed (commit 2c2391b)
+
+Validation status **passed**:
+
+- **Cases:** all 14 cases passed every mandatory numerical correctness gate;
+  `failed_cases` is empty.
+- **Precision flags:** the BF16 reduction flags were `(True, True)` at the start
+  and at the end.
+
+This is the first passing standalone validation. Jobs 26442269 and 26443446
+remain recorded as failed at the job level. The result establishes layer-level
+correctness of the E1 MLP under synthetic weights only. It does not establish
+full-model or PDD correctness; see the full-model section below.
+
 ### Correction to the original tolerance derivation
 
 The earlier justification said that a flipped gate/up intermediate value "stays
@@ -595,23 +609,508 @@ On the MacBook, with the local B0 venv's CPU PyTorch 2.14 and
   B0/E1 FA3 failure is a limitation; E1-only or differing FA3 failures,
   any required-extension failure and any foreign origin are failures.
 
-## Subsequent validation, outside this initial job
+## Full-model PDD correctness validation (prepared, not yet run)
 
-The standalone test directly configures the MLP constructor; it does not establish
-producer-role propagation, startup memory sizing, residual semantics across full
-layers, NIXL transfer correctness or model-output equivalence. The preserved
-pytest suite and real PDD validation remain necessary. No success is claimed
-until the scheduled test actually runs.
+This stage checks Llama-3.1-8B end-to-end through the NIXL connector on two
+A100s with E1 off and on. It is a correctness experiment. The memory, KV
+capacity, TTFT and TPOT it records are indicative only. The worker probe and the
+prompt-logprob requests add overhead, so no performance improvement may be
+claimed from it.
 
-After initial correctness passes, prepare a separately reviewed two-GPU allocation
-using `select=1:ngpus=2`, splitting only the identifiers PBS assigns. Preserve the
-B0 launcher and its integrity checks. Compare matched eager B0/E1 with producer
-budgets 8192 and 65536, decoder budget fixed at 8192, and E1 chunk size 0 or 4096.
-Keep output length at 128 pending diagnostic results. Do not assume either large
-configuration fits. Retain full KV cache and measure startup KV capacity, actual
-runtime memory, maximum input length, TTFT, TPOT, JCT, throughput and failures.
+**The compiled B0 results are not a matched baseline.** `serve-b0.sh` does not
+pass `--enforce-eager`, so the nine preliminary B0 experiments ran with
+torch.compile and CUDA graphs. E1 requires eager execution. Every session here,
+including E1-off, runs eager with an identical configuration.
 
-Use `$HOME/.venvs/prefill-workloads/bin/python` for the existing benchmark client
-and analysis, only inside allocations. Use the B0 `.venv/bin/python` for vLLM and
-MLP validation. No unallocated manual server commands or hardcoded physical GPU
-indices from the earlier runbook remain applicable.
+### Files
+
+| File | Role |
+| --- | --- |
+| `scripts/serve-e1.sh` | Separate E1 launcher; `serve-b0.sh` and its source guard are unchanged |
+| `scripts/e1_worker_probe.py` | Passive activation recorder, loaded only for correctness runs |
+| `workloads/correctness_pdd.py` | Prompt freezing and the session client (standard library only) |
+| `analysis/compare_e1_correctness.py` | Prespecified gates; writes `analysis.json` |
+| `scripts/validate-e1-pdd.pbs` | Two-GPU job; runs all sessions, then the analyzer |
+| `configs/e1-pdd.env.example` | Optional overrides, copied to `$HOME/fyp/e1-pdd.env` |
+| `tests/run_pdd_regression.py`, `tests/mock_vllm_server.py`, `tests/run_probe_regression.py` | Local regression tests (see below) |
+
+### Launcher
+
+`serve-e1.sh` has its own guard and does not bypass or modify the B0 one:
+
+- the E1 `vllm/` diff from the pin must be exactly the three E1 files;
+- build inputs must match the pin;
+- there must be no uncommitted `vllm/` changes;
+- the copied artifact manifest must exist.
+
+It runs `$E1_PY -m vllm.entrypoints.cli.main serve` with process-local
+`PYTHONPATH="$E1_REPO:$E1_REPO/research/prefill_pd/scripts"`. The B0 editable
+installation and the B0 checkout are not modified. The B0 checkout is only read,
+for the WL1/WL2 datasets, after their checksums are verified.
+
+Settings shared by every session:
+
+- the model, `--dtype`, `--max-model-len`, `--max-num-batched-tokens 8192`,
+  `--max-num-seqs` and `--gpu-memory-utilization`, all from `b0.env`;
+- `--enforce-eager`, prefix caching, chunked prefill, FCFS and `--seed 0`;
+- the NIXL `kv_load_failure_policy "fail"`.
+
+What differs between E1-off and E1-on is only
+`VLLM_HYBRID_PREFILL_CHUNK_SIZE` on the producer: 0 or 4096. The decoder is
+always given an explicit 0 and is otherwise identical.
+
+Servers and the proxy bind `127.0.0.1` on ports 8310, 8320 and 8330, with side
+channels 5610 and 5611, all distinct from B0's. Each worker gets one of the
+PBS-assigned devices.
+
+### Worker probe: no RPC surface
+
+The probe does not use `VLLM_SERVER_DEV_MODE` or `/collective_rpc`. That
+endpoint can invoke any worker method by name; dev mode stays disabled, so it is
+not exposed at all.
+
+The probe works as follows:
+
+- `E1Probe` is an empty worker extension. It only causes the worker process to
+  import the module.
+- The import registers global module hooks. These append one JSON line per
+  `LlamaForCausalLM` forward pass, recording:
+    - the MLP row count;
+    - each layer's `hybrid_prefill_chunk_size`;
+    - the number of MLP calls that ran `gate_up_proj` more than once;
+    - calls over the threshold that did not chunk;
+    - the maximum `gate_up_proj` rows;
+    - the first layer's `gate_up_proj` split;
+    - whether MLP layers ran in order.
+- The hooks return nothing, so inputs and outputs are untouched. A CPU test
+  confirms the hooked output is bitwise equal to calling `forward` directly.
+- `LlamaModel` is skipped deliberately: its `support_torch_compile.__call__`
+  bypasses module hooks, whereas `LlamaForCausalLM` keeps the standard
+  `nn.Module.__call__`.
+
+Instead of resetting counters, the client records each set's start and end
+times. The analyzer attributes forward records to sets by timestamp. This gives
+per-set activation for warm-up and every test set, and keeps startup profiling
+passes separate. The client waits for each set to finish before the next one,
+and leaves a two-second gap between sets.
+
+### Sessions (fresh servers each, fixed order)
+
+| Session | Workers | Producer C | Plan |
+| --- | --- | --- | --- |
+| `off-a` | P + D + proxy | 0 | `pdd` |
+| `on` | P + D + proxy | 4096 | `pdd` |
+| `off-b` | P + D + proxy | 0 | `pdd` (repeatability) |
+| `ctrl` | P + D + proxy | 0 | `pdd-control` (batch-perturbation control) |
+| `direct-off` | P only | 0 | `direct` |
+| `direct-on` | P only | 4096 | `direct` |
+
+The `pdd` plan runs these sets in this order:
+
+- `warmup`;
+- sequential `S1`, `S2`, `S3`;
+- concurrent `S3c`;
+- sequential `S4`;
+- concurrent `S4c` and `S5`.
+
+`pdd-control` sends the same prompts, but submits every set concurrently. It
+measures the numerical variation that vLLM already accepts when batch
+composition changes. vLLM is not batch-invariant, which is why
+`tests/v1/determinism` exists. E1 changes GEMM row counts in the same way.
+
+The `direct` plan sends non-streaming `prompt_logprobs=5` requests straight to
+the producer:
+
+- `D1`, sequential;
+- `D1r`, a sequential repeat;
+- `D1c`, the same prompts in concurrent pairs, as the control.
+
+The direct sessions are separate prefill-only sessions, so their cache state
+cannot reach the PDD comparisons. They use `gpu-memory-utilization 0.70` in both
+conditions, for this reason: prompt logprobs allocate a `tokens × vocab` BF16
+logits tensor and an FP32 `log_softmax` (`gpu_model_runner._get_prompt_logprobs_dict`).
+For an 8192-token forward that is about 6.3 GB, which startup profiling does not
+include.
+
+The requests carry no `kv_transfer_params`. The NIXL scheduler then takes its
+normal-finish path (`request_finished` returns `False, None`), so nothing is
+transferred. `prompt_logprobs` also sets `skip_reading_prefix_cache`, so each
+pass recomputes the whole prompt.
+
+### Prompts
+
+The `build` step tokenizes every prompt once, using the producer's `/tokenize`.
+All sessions then send token IDs from one manifest, whose SHA-256 must match in
+every session.
+
+| Set | Contents | Output tokens |
+| --- | --- | --- |
+| `S1` | Natural text, 16, 1000, 4095 and 4096 tokens | 128 |
+| `S2` | Natural text, 4097, 8192, 8193, 8209, 12305, 16385 and 32773 tokens | 128 for 4097 and 8209, otherwise 32 |
+| `S3` | WL1 users 0 and 1, documents 0 to 3 (shared prefixes) | 128 for user 0 document 0, otherwise 32 |
+| `S3c` | WL1 users 2 and 3, documents 0 to 3, concurrent | 32 |
+| `S4` | WL2 shortest and longest eligible record (user 20 or above) | 128 |
+| `S4c` | WL2 three median records, concurrent | 32 |
+| `S5` | 64 natural-text prompts of 512 to 2048 tokens, one burst | 32 |
+| `D1` | `S1`, `S2` up to 24576 tokens, first `S3`, first `S4` (direct only) | 1 |
+
+Why the prompts are chosen this way:
+
+- **Natural text.** WL1/WL2 prompts are `userN:` followed by repeated `Hi`
+  tokens, which gives nearly deterministic next-token distributions and little
+  numerical sensitivity. Natural text, from the checked-out `docs/**/*.md`, is
+  therefore used for the synthetic sets.
+- **No unintended prefix sharing.** Natural-text prompts are disjoint slices of
+  one token stream. WL2 users are restricted to indices of 20 or above, because
+  WL1 and WL2 user *i* share a long `Hi` prefix.
+- **Exercising E1.** At a budget of 8192, a 4097-token forward splits into
+  4096 + 1, and 8209 tokens into an 8192 forward (two full chunks) plus 17.
+
+Requests use temperature 0, `ignore_eos`, `logprobs=5`, `return_token_ids` and
+`return_tokens_as_token_ids`, and stream through the toy proxy. The proxy sends
+the producer `max_tokens=1` with `do_remote_decode`; every generated token comes
+from the decoder. Output lengths are 32, with the 128-token subset above. The
+official primary benchmark output length remains 16.
+
+### Verified references
+
+- **Pinned `check_logprobs_close`** (`tests/models/utils.py`):
+    - prompt logprobs require equal top-k key sets at every position;
+    - for generated tokens, at the first mismatch each sequence's token must be in
+    the other's top-k, and the loop then stops.
+- **Upstream main** (fetched 2026-12-09) has the same rule, with an optional
+  `near_tie_tol` (default 0) and a separate `check_logprobs_shift` (a mean/max
+  logprob-shift bound).
+- Top-5 membership is used as a necessary condition only. On its own it does not
+  establish correctness.
+- **FlashAttention 2× rule:** verified earlier (see above).
+- **NIXL counters** are Prometheus counters, exposed as `<name>_total` and
+  created at 0 per engine at startup. `nixl_num_kv_expired_reqs` is counted on
+  the producer and the failure counters on the decoder. Both endpoints are
+  scraped before and after every set.
+
+### Acceptance criteria (fixed before the GPU run)
+
+The constants are in `compare_e1_correctness.py`:
+
+- `RATIO = 2`;
+- `FLOOR_NAT = 1/16`;
+- `DIVERGENCE_SLACK = 1`.
+
+They are **provisional engineering acceptance thresholds** for this
+experiment. They are not universal BF16 rounding guarantees, and they do not
+claim that any larger difference is necessarily wrong. They are fixed now and
+must not be tuned after E1 GPU results are seen. If they prove unsuitable,
+that is reported as a finding, with the original verdict kept, and any revised
+thresholds are prespecified for a new run.
+
+The limit for a metric whose control value is `c` is `2 × max(c, 1/16)`:
+
+- **The 2× factor** is borrowed from the form of FlashAttention's accuracy test:
+  E1's error may be at most twice an accepted reference variation.
+- **The 1/16-nat floor** equals half the BF16 spacing for logits in [16, 32).
+  It is a heuristic lower bound that stops a control that happens to be zero
+  from demanding bitwise equality. It is not a bound on vLLM's logprob error.
+- **The near-tie rule** relies on the fact that a perturbation of at most *d*
+  per logprob can only reorder two tokens whose gap is at most 2*d*.
+
+#### How the controls are obtained
+
+- **Prompt logprobs.** The control is `D1c`, run in the `direct-off` session.
+  That session uses:
+    - the same prefill-only server type as `direct-on`;
+    - the same `--gpu-memory-utilization 0.70`;
+    - the same model, dtype, max model length, max batched tokens (8192), max num
+    seqs and probe;
+    - the same manifest prompts as `D1`.
+
+  The only difference is that `D1c` submits the prompts in concurrent pairs, so
+  two requests can share a forward pass. The control variation is the
+  per-position difference between `direct-off` `D1c` and `direct-off` `D1`,
+  over the same prompts longer than C that the E1 comparison uses.
+
+  Prompt-logprob requests skip prefix-cache reads, so running `D1c` after `D1`
+  and `D1r` does not change what it computes.
+
+  The matched-configuration gate enforces that `direct-off` and `direct-on`
+  have identical recorded configurations.
+- **Generated tokens.** The control is the `ctrl` session: the same PDD
+  configuration, with every set submitted concurrently, compared with `off-a`.
+- **Was the control actually perturbed?** For each control, the analyzer
+  reports whether its batch shapes really differed from the reference
+  (`control_perturbation`). If they did not, the control variation is near zero
+  and the floor governs. This is reported, not hidden.
+
+Every gate below must pass. The analyzer status is:
+
+- `passed` only if all gates pass;
+- `incomplete` if any session, set, request, probe record or the job session
+  status is missing or unfinished;
+- `failed` otherwise.
+
+#### Completeness gates (status `incomplete` on failure)
+
+- **`complete:job_sessions`:** `sessions.json`, written by the job after every
+  session transition, shows all six sessions `completed`. A session left
+  `running` (for example after a walltime kill), `failed` or
+  `skipped_insufficient_walltime` fails this gate.
+- **`complete:prompt_manifest`:** `prompts.json` exists.
+- **`complete:sessions_and_sets`:** for every session:
+    - `client.json` and `meta.json` load;
+    - kind, plan and chunk size match the specification;
+    - the set list equals the plan;
+    - every set's request IDs equal the manifest's, in order;
+    - the manifest digest matches;
+    - probe records exist for every expected role.
+
+  When this gate fails, analysis stops, so no comparison runs on partial data.
+
+#### Integrity gates
+
+- **Completion:**
+    - every request returns HTTP 200 with no client error;
+    - the prompt token IDs are echoed and equal to those sent;
+    - `usage.prompt_tokens` equals the prompt length;
+    - PDD requests finish with `length` after exactly `max_tokens` tokens, with a
+    logprob and a top-5 dict per token;
+    - each sampled token appears in its own top-5 dict with the same value;
+    - direct requests return one prompt logprob per prompt token;
+    - every recorded logprob is finite.
+- **Matched configuration:** all PDD sessions share one recorded configuration,
+  and both direct sessions share another.
+- **NIXL:** in every PDD session and every set, the deltas of
+  `nixl_num_failed_transfers`, `nixl_num_failed_notifications`,
+  `nixl_num_kv_expired_reqs` and `nixl_num_notifications_after_expiry` are all
+  zero. A counter missing from both endpoints fails the gate.
+
+#### Activation gates
+
+- **Producer:** for every producer forward:
+    - each layer reports C (4096 or 0);
+    - layers run in order;
+    - the layer count is consistent;
+    - the first layer's `gate_up_proj` rows sum to the forward's rows.
+
+  With E1 on, every layer chunks if and only if rows > C, and no
+  `gate_up_proj` call exceeds C.
+- **Decoder:** every decoder forward in every session, including startup,
+  reports C = 0 and no chunked calls.
+- **E1 exercised:** in the E1-on session, sets `S2`, `S3`, `S4` and direct `D1`
+  each contain at least one producer forward with rows > C.
+
+#### Exact-equality gates
+
+- **Repeatability:** `off-a` and `off-b` are bitwise identical on all
+  sequential sets:
+    - tokens, logprobs, top-5 dicts and prompt IDs;
+    - producer and decoder per-forward row sequences.
+
+  `D1` must equal `D1r` within each direct session. A failure is investigated,
+  not relaxed.
+- **Matched conditions:** `on` and `off-a` have identical producer and decoder
+  per-forward row sequences in every sequential set.
+- **Inactive path:** sequential sets with no producer forward above C in
+  either run (`S1` at minimum, which is required) are bitwise identical between
+  `on` and `off-a`. Direct prompts of C tokens or fewer have bitwise identical
+  prompt logprobs.
+
+#### Numerical gates, generated tokens
+
+These compare `on` with `off-a`, against `ctrl` with `off-a`, over the
+sequential sets where E1 activated:
+
+- **Cross top-5:** at every divergence, in sequential and concurrent sets, each
+  token is in the other run's top-5 (the upstream rule; necessary, not
+  sufficient).
+- **Divergence count:** at most 2 × the control's divergences + 1.
+- **Logprob shift:** the mean and the maximum absolute sampled-token logprob
+  shift over aligned positions before divergence are each within
+  `2 × max(control, 1/16)`.
+- **Near ties:** the `off-a` gap between the two diverging tokens is within
+  `2 × max(control maximum shift, 1/16)`. A token outside the top-5 counts as
+  an infinite gap.
+
+#### Numerical gates, prompt logprobs
+
+These compare `direct-on` `D1` with `direct-off` `D1`, against the `D1c`
+control above, over prompts longer than C. The metrics use the actual-token
+logprob at every position after the first:
+
+- **Shift:** the mean, 99th-percentile and maximum absolute shift are each
+  within `2 × max(control, 1/16)`.
+- **Top-1 changes:** every top-1 change is a near-tie under the same rule.
+
+Any NaN or infinity makes the affected statistics infinite, so these gates fail
+closed.
+
+#### Transfer volume
+
+Equal decoder KV capacity alone is **not** treated as evidence of identical
+cache residency or transfer conditions. Transferred bytes and transfer counts
+must be equal between `on` and `off-a` for a sequential set only when all of the
+following hold for that set:
+
+- the decoder's logged KV capacity is identical in both sessions;
+- the decoder per-forward row sequences are identical;
+- the decoder's per-set deltas of `prefix_cache_queries`, `prefix_cache_hits`,
+  `external_prefix_cache_queries` and `external_prefix_cache_hits` are
+  identical and present. The external counters count tokens the decoder loads
+  through the connector.
+- there are no preemptions on either worker in either session.
+
+For every set, the analyzer records the values and the specific reasons the
+conditions were not established. Concurrent sets, where prefix-cache reuse
+depends on timing, and any set without this evidence are reported only. The
+producer's KV capacity may legitimately differ, because E1 lowers its profiling
+peak.
+
+### Report-only
+
+- Divergence positions and every divergence gap in both runs.
+- Concurrent-set divergence counts: `on`, `off-b` and `ctrl`, each against
+  `off-a`.
+- Whether each control actually perturbed batch shapes.
+- Prompt-logprob top-1 flip rate, top-5 mismatch rate, and whether the
+  upstream strict top-k equality would have held.
+- Prompt-logprob statistics by region: unchunked forwards, full chunks and
+  remainder rows.
+- Peak GPU memory from `nvidia-smi` (500 ms samples).
+- The logged `Available KV cache memory` and `GPU KV cache size`.
+- Median TTFT and TPOT per set.
+- NIXL transfer volumes and the evidence behind any gating.
+
+### Walltime and incomplete runs
+
+**Estimate (not measured):** six fresh server starts. The prefill and decode
+workers load in parallel, at about 2–4 minutes per start for an 8B model from
+shared storage. Workload per PDD session:
+
+- about 430k prefill tokens, of which the largest prompts are 32k and about 60k;
+- about 1,500 sequential eager decode steps.
+
+That is about 5–8 minutes per PDD session. Each direct session, three passes of
+about 105k prompt tokens with prompt-logprob serialization, takes about 5
+minutes. The total is about 45–70 minutes against the 2-hour limit. This is an
+estimate only.
+
+**Safeguards:**
+
+- `E1_JOB_BUDGET_SECONDS` (default 6900) reserves time for teardown and the
+  analyzer.
+- A session is not started with less than `E1_MIN_SESSION_SECONDS` (default
+  900) remaining; it is marked `skipped_insufficient_walltime`.
+- Each client run is bounded by the remaining budget, and server start-up by
+  `E1_STARTUP_TIMEOUT`.
+
+**What survives a failure:**
+
+- Every session writes into its own directory, and the client rewrites
+  `client.json` after each completed set, so completed sessions and sets are
+  always kept.
+- A failed or timed-out session is stopped and recorded in `sessions.json` and
+  `failed-sessions.txt`. The job continues with the next session, prints
+  `VALIDATION INCOMPLETE`, and exits nonzero.
+- If PBS kills the job, the running session stays `running`. Running the
+  analyzer later, inside an allocation, reports `incomplete`.
+
+### Local regression tests (not GPU results)
+
+These are kept in `research/prefill_pd/tests/`, as plain scripts rather than
+pytest, and are not part of the upstream `tests/` tree:
+
+```bash
+# Client and analyzer against a format-only mock server (standard library only):
+python -I research/prefill_pd/tests/run_pdd_regression.py
+# Probe with the real E1 LlamaMLP on CPU (needs a vLLM-importable environment):
+TORCHDYNAMO_DISABLE=1 PYTHONPATH="$PWD" python research/prefill_pd/tests/run_probe_regression.py
+```
+
+`run_pdd_regression.py` does the following:
+
+- runs the real client against `mock_vllm_server.py` for all six sessions;
+- synthesizes probe records inside the recorded set windows;
+- requires the clean result to pass, with the control-perturbation report
+  present and the transfer-volume gate actually applied;
+- requires each of 42 injected faults to produce exactly the expected failed
+  gates and status.
+
+The faults include:
+
+- the original 28 cases;
+- running, skipped and missing sessions;
+- missing status or manifest files;
+- missing sets, requests and probe records;
+- a changed plan;
+- mismatched direct GPU utilization and missing configuration;
+- transfer-byte differences with full evidence (must fail);
+- transfer-byte differences with differing decoder hits or with preemption
+  (must not be gated).
+
+Local development exposed these analyzer and probe defects, all fixed before
+any GPU run:
+
+- a crash on a token missing from its top-5 dict;
+- order-dependent NaN handling in `max()`;
+- a probe split record tied to layer ordinal 0;
+- missing probe records being misread as an inactive E1 path.
+
+### Remaining risks
+
+- **Unexercised on GPU:** the hooks have not run inside a real vLLM worker. If
+  they never fire, the job is reported `incomplete` because of missing probe
+  records.
+- **Walltime:** the estimate above is unmeasured.
+- **Control strength:** a control that barely changes batch shapes leaves the
+  floor in charge. `control_perturbation` makes this visible.
+- **Producer KV capacity:** E1-on may have more producer KV capacity than
+  E1-off. This is reported, not treated as an error.
+- **Repeatability:** E1-off repeatability is a real empirical question. If it
+  fails, the cause is investigated before any E1 conclusion.
+
+### NSCC commands (login node: file operations and submission only)
+
+```bash
+export E1_REPO="$HOME/fyp/vllm-e1" E1_COMMIT=<new full hash>
+git -C "$E1_REPO" status --short          # expect only: ?? e1-artifacts.paths
+(
+  set -euo pipefail
+  git -C "$E1_REPO" fetch origin feat/e1-hybrid-prefilling
+  git -C "$E1_REPO" checkout --detach "$E1_COMMIT"
+  test "$(git -C "$E1_REPO" rev-parse HEAD)" = "$E1_COMMIT"
+  test -s "$HOME/fyp/vllm-fyp/research/prefill_pd/workloads/generated/wl1.json"
+  test -s "$HOME/fyp/vllm-fyp/research/prefill_pd/workloads/generated/wl2.json"
+)
+# Optional overrides: cp "$E1_REPO/research/prefill_pd/configs/e1-pdd.env.example" "$HOME/fyp/e1-pdd.env"
+cd "$E1_REPO" && qsub research/prefill_pd/scripts/validate-e1-pdd.pbs   # only after approval
+```
+
+Results go to `$HOME/fyp/e1-pdd-validation/<jobid>/`. `sessions.json` gives each
+session's state; `analysis.json` gives the overall status (`passed`, `failed`
+or `incomplete`), the failed gates, each gate's detail, and the report-only
+data.
+
+## After PDD correctness: performance comparison
+
+Only after the correctness gates pass, compare these matched eager
+configurations with the probe disabled (leave `E1_PROBE_DIR` unset):
+
+| Configuration | Producer budget | E1 chunking |
+| --- | --- | --- |
+| B0 | 8192 | disabled |
+| B0-large | 65536 | disabled |
+| E1-small | 8192 | enabled |
+| E1-large | 65536 | enabled |
+
+Keep the decoder configuration identical across all four, retain full KV for
+NIXL, and do not assume B0-large fails or E1-large fits. Measure:
+
+- activation memory and startup KV capacity;
+- supported context length;
+- TTFT, TPOT and JCT;
+- throughput and failures.
+
+The official primary output length is 16.
+
+Use `$HOME/.venvs/prefill-workloads/bin/python` for clients and analysis, and
+the B0 `.venv/bin/python` for vLLM, only inside allocations. Do not hardcode
+physical GPU indices.
