@@ -12,13 +12,14 @@ git diff --quiet "$BASELINE_COMMIT" -- "${code[@]}"
 common=("$MODEL" --served-model-name b0 --tokenizer "$MODEL"
   --dtype "${DTYPE:?}" --max-model-len "${MAX_MODEL_LEN:?}"
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:?}"
-  --max-num-seqs "${MAX_NUM_SEQS:?}"
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:?}"
   --enable-prefix-caching --enable-chunked-prefill --scheduling-policy fcfs
   --seed 0)
 case "${1:-}" in
-  prefill) gpu=${PREFILL_GPU:?}; port=8100; side=5600; role=kv_producer ;;
-  decode) gpu=${DECODE_GPU:?}; port=8200; side=5601; role=kv_consumer ;;
+  prefill) gpu=${PREFILL_GPU:?}; port=8100; side=5600; role=kv_producer
+    max_seqs=${PREFILL_MAX_NUM_SEQS:-${MAX_NUM_SEQS:?}} ;;
+  decode) gpu=${DECODE_GPU:?}; port=8200; side=5601; role=kv_consumer
+    max_seqs=${DECODE_MAX_NUM_SEQS:-${MAX_NUM_SEQS:?}} ;;
   proxy)
     exec .venv/bin/python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
       --port 8192 --prefiller-hosts localhost --prefiller-ports 8100 \
@@ -26,5 +27,5 @@ case "${1:-}" in
   *) echo 'Usage: bash serve-b0.sh prefill|decode|proxy' >&2; exit 2 ;;
 esac
 export CUDA_VISIBLE_DEVICES=$gpu VLLM_NIXL_SIDE_CHANNEL_PORT=$side
-exec .venv/bin/vllm serve "${common[@]}" --port "$port" \
+exec .venv/bin/vllm serve "${common[@]}" --max-num-seqs "$max_seqs" --port "$port" \
   --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"$role\",\"kv_load_failure_policy\":\"fail\"}"

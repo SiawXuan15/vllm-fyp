@@ -12,8 +12,14 @@ SERVE="$ROOT/scripts/serve-b0.sh"
 : "${1:?Usage: calibrate-b0.sh NEW_RESULT_DIR}"
 : "${MODEL:?Source b0.env first}"
 : "${WORKLOAD_PYTHON:?Source calibration.env first}"
-: "${WL1_QPS_VALUES:?}"
-: "${WL2_QPS_VALUES:?}"
+: "${WL1_QPS_VALUES?Set WL1_QPS_VALUES (empty to skip)}"
+: "${WL2_QPS_VALUES?Set WL2_QPS_VALUES (empty to skip)}"
+[[ -n ${WL1_QPS_VALUES//[[:space:]]/} || -n ${WL2_QPS_VALUES//[[:space:]]/} ]] || {
+    echo "At least one workload is required" >&2
+    exit 1
+}
+export PREFILL_MAX_NUM_SEQS="${PREFILL_MAX_NUM_SEQS:-${MAX_NUM_SEQS:?}}"
+export DECODE_MAX_NUM_SEQS="${DECODE_MAX_NUM_SEQS:-${MAX_NUM_SEQS:?}}"
 : "${ARRIVAL_SEED:?}"
 : "${OUTPUT_LEN:?}"
 : "${SERVER_STARTUP_TIMEOUT:?}"
@@ -28,7 +34,10 @@ SERVE="$ROOT/scripts/serve-b0.sh"
     echo 'Ports must match serve-b0.sh' >&2
     exit 1
 }
-[[ $OUTPUT_LEN == 128 ]] || { echo 'Expected 128 output tokens' >&2; exit 1; }
+for value in "$OUTPUT_LEN" "$PREFILL_MAX_NUM_SEQS" "$DECODE_MAX_NUM_SEQS"; do
+    [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "Invalid positive integer: $value" >&2; exit 1; }
+done
+(( OUTPUT_LEN >= 2 )) || { echo "TPOT requires at least two output tokens" >&2; exit 1; }
 for tool in uv setsid timeout nvidia-smi curl; do
     command -v "$tool" >/dev/null
 done
@@ -155,11 +164,12 @@ record_metadata() {
     for name in \
         MODEL BASELINE_COMMIT DTYPE \
         MAX_MODEL_LEN MAX_BATCHED_TOKENS \
-        MAX_NUM_SEQS GPU_MEMORY_UTILIZATION \
+        MAX_NUM_SEQS PREFILL_MAX_NUM_SEQS DECODE_MAX_NUM_SEQS \
+        GPU_MEMORY_UTILIZATION \
         PREFILL_GPU DECODE_GPU \
         UCX_TLS UCX_NET_DEVICES \
         WL1_QPS_VALUES WL2_QPS_VALUES \
-        ARRIVAL_SEED OUTPUT_LEN \
+        ARRIVAL_SEED OUTPUT_LEN WARMUP_OUTPUT_LEN \
         VLLM_LOGGING_LEVEL SERVER_STARTUP_TIMEOUT BENCHMARK_TIMEOUT \
         GPU_SAMPLE_INTERVAL_MS PREFILL_PORT DECODE_PORT PROXY_PORT
     do
@@ -188,6 +198,7 @@ capture_metrics() {
 warmup() {
     local out="$1"
 
+    # Keep the warm-up identical across timed output-length comparisons.
     curl -fsS --max-time 180 \
         "http://127.0.0.1:$PROXY_PORT/v1/completions" \
         -H "Content-Type: application/json" \
