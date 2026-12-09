@@ -38,6 +38,7 @@ for value in "$OUTPUT_LEN" "$PREFILL_MAX_NUM_SEQS" "$DECODE_MAX_NUM_SEQS"; do
     [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "Invalid positive integer: $value" >&2; exit 1; }
 done
 (( OUTPUT_LEN >= 2 )) || { echo "TPOT requires at least two output tokens" >&2; exit 1; }
+export WARMUP_OUTPUT_LEN=128
 for tool in uv setsid timeout nvidia-smi curl; do
     command -v "$tool" >/dev/null
 done
