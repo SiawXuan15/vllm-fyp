@@ -2307,6 +2307,7 @@ class VllmConfig:
                 custom_ops.append("+quant_fp8")
 
         self._verify_kv_transfer_compat()
+        self.get_hybrid_prefill_chunk_size()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
@@ -2317,6 +2318,47 @@ class VllmConfig:
                 )
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
+
+    def get_hybrid_prefill_chunk_size(self) -> int:
+        """Resolve and validate the producer-only E1 MLP prototype."""
+        chunk_size = envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE
+        if chunk_size < 0:
+            raise ValueError("VLLM_HYBRID_PREFILL_CHUNK_SIZE must be nonnegative")
+        kv_config = self.kv_transfer_config
+        if (
+            chunk_size == 0
+            or kv_config is None
+            or not kv_config.is_kv_producer
+            or kv_config.is_kv_consumer
+        ):
+            return 0
+
+        model = self.model_config
+        if (
+            model is None
+            or model.hf_config.model_type != "llama"
+            or model.architectures != ["LlamaForCausalLM"]
+            or model.model_impl not in ("auto", "vllm")
+            or model.model_class_overrides
+            or model.runner_type != "generate"
+            or model.dtype != torch.bfloat16
+            or model.quantization is not None
+            or self.quant_config is not None
+            or not model.enforce_eager
+            or self.compilation_config.mode != CompilationMode.NONE
+            or self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            or self.parallel_config.tensor_parallel_size != 1
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.lora_config is not None
+            or self.speculative_config is not None
+        ):
+            raise ValueError(
+                "VLLM_HYBRID_PREFILL_CHUNK_SIZE requires native unquantized "
+                "BF16 LlamaForCausalLM, TP=1, PP=1 and --enforce-eager, "
+                "without model-class overrides, pooling, LoRA or speculative "
+                "decoding (initial E1 prototype)."
+            )
+        return chunk_size
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the

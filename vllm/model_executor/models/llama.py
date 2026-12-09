@@ -90,8 +90,10 @@ class LlamaMLP(nn.Module):
         prefix: str = "",
         reduce_results: bool = True,
         disable_tp: bool = False,
+        hybrid_prefill_chunk_size: int = 0,
     ) -> None:
         super().__init__()
+        self.hybrid_prefill_chunk_size = hybrid_prefill_chunk_size
         self.gate_up_proj = MergedColumnParallelLinear(
             input_size=hidden_size,
             output_sizes=[intermediate_size] * 2,
@@ -116,6 +118,17 @@ class LlamaMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        chunk_size = self.hybrid_prefill_chunk_size
+        if chunk_size > 0 and x.shape[0] > chunk_size:
+            output = torch.empty_like(x)
+            for start in range(0, x.shape[0], chunk_size):
+                output[start : start + chunk_size] = self._forward(
+                    x[start : start + chunk_size]
+                )
+            return output
+        return self._forward(x)
+
+    def _forward(self, x):
         x, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
         x, _ = self.down_proj(x)
@@ -304,6 +317,7 @@ class LlamaDecoderLayer(nn.Module):
             quant_config=quant_config,
             bias=getattr(config, "mlp_bias", False),
             prefix=f"{prefix}.mlp",
+            hybrid_prefill_chunk_size=vllm_config.get_hybrid_prefill_chunk_size(),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(

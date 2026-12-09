@@ -62,6 +62,79 @@ from vllm.v1.attention.backend import AttentionCGSupport
 DEVICE_TYPE = current_platform.device_type
 
 
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both", "kv_producer"])
+@pytest.mark.parametrize("chunk_size", [0, 4096])
+def test_hybrid_prefill_requires_producer_model(monkeypatch, role, chunk_size):
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "0")
+    config = VllmConfig(
+        kv_transfer_config=(
+            KVTransferConfig(kv_connector="NixlConnector", kv_role=role)
+            if role is not None
+            else None
+        )
+    )
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", str(chunk_size))
+    if role == "kv_producer" and chunk_size:
+        with pytest.raises(ValueError, match="initial E1 prototype"):
+            config.get_hybrid_prefill_chunk_size()
+    else:
+        assert config.get_hybrid_prefill_chunk_size() == 0
+
+
+def test_hybrid_prefill_rejects_negative_size(monkeypatch):
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "-1")
+    with pytest.raises(ValueError, match="must be nonnegative"):
+        VllmConfig()
+
+
+@pytest.mark.parametrize(
+    "model_kwargs,parallel_kwargs,supported",
+    [
+        ({}, {}, True),
+        ({"dtype": "float16"}, {}, False),
+        ({"enforce_eager": False}, {}, False),
+        ({"model_impl": "transformers"}, {}, False),
+        ({"runner": "pooling", "convert": "embed"}, {}, False),
+        ({}, {"tensor_parallel_size": 2}, False),
+    ],
+)
+def test_hybrid_prefill_supported_configuration(
+    monkeypatch, tmp_path, model_kwargs, parallel_kwargs, supported
+):
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        **{"dtype": "bfloat16", "enforce_eager": True, **model_kwargs},
+    )
+    parallel_config = ParallelConfig(
+        distributed_executor_backend="mp", **parallel_kwargs
+    )
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_producer"
+    )
+    config_kwargs = dict(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        kv_transfer_config=kv_transfer_config,
+    )
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "4096")
+    if supported:
+        config = VllmConfig(**config_kwargs)
+        assert config.get_hybrid_prefill_chunk_size() == 4096
+    else:
+        with pytest.raises(ValueError, match="initial E1 prototype"):
+            VllmConfig(**config_kwargs)
+
+
 def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch):
     calls = []
 

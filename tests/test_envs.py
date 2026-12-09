@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +18,31 @@ from vllm.envs import (
     environment_variables,
 )
 from vllm.exceptions import VLLMValidationError
+
+
+def test_hybrid_prefill_chunk_size_default_and_override(monkeypatch):
+    monkeypatch.delenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", raising=False)
+    assert envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE == 0
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "4096")
+    assert envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE == 4096
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "invalid")
+    with pytest.raises(ValueError):
+        _ = envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE
+
+
+def test_hybrid_prefill_chunk_size_reaches_subprocess(monkeypatch):
+    monkeypatch.setenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "4096")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from vllm import envs; "
+            "envs.enable_envs_cache(); "
+            "assert envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE == 4096",
+        ],
+        check=True,
+        timeout=60,
+    )
 
 
 def test_object_storage_shm_default_name():
