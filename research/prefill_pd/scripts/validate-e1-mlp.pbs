@@ -1,0 +1,53 @@
+#!/bin/bash
+#PBS -N e1-mlp-validation
+#PBS -l select=1:ngpus=1
+#PBS -l walltime=01:00:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+set -eo pipefail
+: "${PBS_JOBID:?Run only in a scheduled PBS allocation}"
+: "${CUDA_VISIBLE_DEVICES:?PBS must assign CUDA_VISIBLE_DEVICES}"
+assigned_devices=$CUDA_VISIBLE_DEVICES
+case "$assigned_devices" in
+  *,*) echo "Expected one PBS-assigned GPU" >&2; exit 1 ;;
+esac
+
+# shellcheck disable=SC1091
+source "$HOME/fyp/activate-build.sh"
+# shellcheck disable=SC1091
+source "$HOME/fyp/b0.env"
+set -u
+export CUDA_VISIBLE_DEVICES="$assigned_devices"
+export B0_REPO="$HOME/fyp/vllm-fyp"
+export E1_REPO="$HOME/fyp/vllm-e1"
+export E1_PY="$B0_REPO/.venv/bin/python"
+export PYTHONDONTWRITEBYTECODE=1
+export GIT_OPTIONAL_LOCKS=0
+export HF_HUB_OFFLINE=1
+export VLLM_HYBRID_PREFILL_CHUNK_SIZE=0
+export VLLM_BATCH_INVARIANT=0
+validator="$E1_REPO/research/prefill_pd/scripts/validate-e1-mlp.py"
+result_dir="$HOME/fyp/e1-validation/$PBS_JOBID"
+mkdir -p "$(dirname "$result_dir")"
+mkdir "$result_dir"
+
+git -C "$E1_REPO" rev-parse HEAD > "$result_dir/commit.txt"
+git -C "$E1_REPO" diff > "$result_dir/changes.patch"
+git -C "$E1_REPO" status --short > "$result_dir/status.txt"
+git -C "$B0_REPO" rev-parse HEAD > "$result_dir/b0-commit.txt"
+git -C "$B0_REPO" status --short > "$result_dir/b0-status.txt"
+cp "$validator" "$E1_REPO/research/prefill_pd/scripts/validate-e1-mlp.pbs" \
+  "$E1_REPO/e1-artifacts.paths" "$result_dir/"
+
+# Neutral cwd: origins must come from the installation, not the current directory.
+cd "$result_dir"
+# Unchanged B0 installation, in its own process and without E1 on the path.
+env -u PYTHONPATH "$E1_PY" "$validator" \
+  --probe-root "$B0_REPO" --output "$result_dir/b0-imports.json"
+# E1: same interpreter; process-local PYTHONPATH only.
+PYTHONPATH="$E1_REPO" "$E1_PY" "$validator" --output "$result_dir/result.json" \
+  --b0-imports "$result_dir/b0-imports.json"
+echo "Validation completed: $result_dir"
