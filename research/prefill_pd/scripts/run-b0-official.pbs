@@ -1,0 +1,70 @@
+#!/bin/bash
+#PBS -N b0-official
+#PBS -l select=1:ngpus=2
+#PBS -l walltime=03:00:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# One repetition (12 runs) of the official B0 benchmark on one two-GPU
+# allocation. See docs/official-b0.md. Prerequisite: create
+# $HOME/fyp/official.env from research/prefill_pd/configs/official.env.example.
+#
+#   qsub -v REPETITION=rep1,EXPECTED_COMMIT=<40-hex> \
+#       $HOME/fyp/vllm-fyp/research/prefill_pd/scripts/run-b0-official.pbs
+#
+# Resubmitting the same repetition retries only runs without an
+# execution-valid attempt. Override any path below with qsub -v NAME=VALUE.
+
+set -euo pipefail
+
+: "${REPETITION:?qsub -v REPETITION=repN,EXPECTED_COMMIT=...}"
+: "${EXPECTED_COMMIT:?qsub -v REPETITION=repN,EXPECTED_COMMIT=...}"
+
+# PBS-assigned GPUs, captured before any setup script can change them.
+ASSIGNED_GPUS="${CUDA_VISIBLE_DEVICES:?PBS did not set CUDA_VISIBLE_DEVICES}"
+
+REPO_DIR="${REPO_DIR:-$HOME/fyp/vllm-fyp}"
+SITE_SETUP="${SITE_SETUP:-$HOME/fyp/activate-build.sh}"
+B0_ENV="${B0_ENV:-$HOME/fyp/b0.env}"
+OFFICIAL_ENV="${OFFICIAL_ENV:-$HOME/fyp/official.env}"
+
+set +u
+# shellcheck source=/dev/null
+source "$SITE_SETUP"
+set -u
+cd "$REPO_DIR"
+# shellcheck source=/dev/null
+source "$B0_ENV"
+# shellcheck source=/dev/null
+source "$OFFICIAL_ENV"
+: "${CAMPAIGN_ROOT:?Set CAMPAIGN_ROOT in $OFFICIAL_ENV}"
+export REPETITION EXPECTED_COMMIT
+
+IFS=, read -r -a assigned <<< "$ASSIGNED_GPUS"
+if (( ${#assigned[@]} != 2 )); then
+    echo "Expected 2 PBS-assigned GPUs, got: $ASSIGNED_GPUS" >&2
+    exit 1
+fi
+uuids=()
+for id in "${assigned[@]}"; do
+    if [[ $id == GPU-* ]]; then
+        uuids+=("$id")
+    else
+        uuids+=("$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "$id")")
+    fi
+done
+export PREFILL_GPU="${uuids[0]}" DECODE_GPU="${uuids[1]}"
+
+# Record the job's initial open-file limits; the runner raises soft (never
+# lowers it) and enforces >= 4096.
+export NOFILE_SOFT_AT_JOB_START NOFILE_HARD_AT_JOB_START
+NOFILE_SOFT_AT_JOB_START=$(ulimit -Sn)
+NOFILE_HARD_AT_JOB_START=$(ulimit -Hn)
+
+echo "Job ${PBS_JOBID} on $(hostname); CUDA_VISIBLE_DEVICES=$ASSIGNED_GPUS"
+echo "repetition=$REPETITION expected_commit=$EXPECTED_COMMIT"
+echo "prefill=$PREFILL_GPU decode=$DECODE_GPU"
+exec bash research/prefill_pd/scripts/run-b0-official.sh "$CAMPAIGN_ROOT"

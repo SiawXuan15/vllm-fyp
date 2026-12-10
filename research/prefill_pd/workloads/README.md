@@ -56,6 +56,7 @@ Generated datasets and benchmark outputs are excluded from Git.
 | `generate_wl2.sh` | Generate WL2 |
 | `validate_dataset.py` | Validate token lengths and dataset structure |
 | `request_arrivals.py` | Generate reproducible timed (`--qps`) or all-at-once (`--all-at-once`) arrival schedules |
+| `freeze_official_conditions.py` | Freeze the official B0 traces and manifest from the saturation summary (`--verify` to check) |
 | `async_replay.py` | Test asynchronous request timing |
 | `benchmark_pdd.py` | Execute HTTP benchmarks against PDD |
 | `mock_server.py` | Test benchmark functionality locally |

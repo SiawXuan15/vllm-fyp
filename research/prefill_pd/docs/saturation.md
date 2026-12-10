@@ -434,3 +434,21 @@ Result directories are created with `mkdir` and are never reused.
   processes regardless.
 - **Results are hardware- and revision-specific.** They apply to
   2 x A100-SXM4-40GB, Llama-3.1-8B BF16 and this vLLM revision.
+
+## 8. Results
+
+NSCC job `26443289.pbs101` completed all six repetitions validly. The
+authoritative values are the unrounded floats in
+`$HOME/fyp/results/b0-saturate-26443289.pbs101/saturation-summary.json`. The
+values below are rounded for reading only.
+
+| Workload | rep1 | rep2 | rep3 | Mean (reference QPS) | SD |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WL1 | 23.4771 | 23.4791 | 23.5067 | 23.4876 | 0.016579 |
+| WL2 | 0.204976 | 0.204870 | 0.204919 | 0.204922 | 0.0000530402 |
+
+[official-b0.md](official-b0.md) freezes the resulting benchmark grid
+(0.25x–4x) into committed traces and a manifest. Every variant uses this B0
+reference, rather than its own saturation point. This deviates from
+PrefillOnly, which scales each system from a fixed base rate; see
+official-b0.md §2.

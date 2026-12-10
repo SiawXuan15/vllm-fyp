@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""End-to-end regression tests for the official B0 benchmark infrastructure.
+
+Runs the real freeze script, runner (run-b0-official.sh) and analyzer against
+CPU stub servers (stub_pdd_server.py) in a throw-away git repository with
+small synthetic datasets. Needs bash, git, curl, perl and the workload Python
+(aiohttp, numpy, regex). Ports 8100, 8200 and 8192 must be free.
+
+Usage: run_official_regression.py --workdir NEW_DIR [--quick]
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent
+FILES = (
+    "scripts/run-b0-official.sh",
+    "scripts/b0-common.sh",
+    "analysis/analyze_official.py",
+    "analysis/analyze_bottlenecks.py",
+    "analysis/analyze_results.py",
+    "workloads/request_arrivals.py",
+    "workloads/benchmark_pdd.py",
+    "workloads/freeze_official_conditions.py",
+    "configs/official.env.example",
+    "tests/stub_pdd_server.py",
+)
+BASELINE = "b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0"
+FACTORS = (0.25, 0.5, 1, 2, 3, 4)
+REFERENCE = {"wl1": 40.0, "wl2": 8.0}
+
+STUBS = {
+    "uname": "echo Linux\n",
+    "setsid": "exec perl -e 'setpgrp(0, 0); exec @ARGV or die $!' -- \"$@\"\n",
+    "timeout": 'shift 2\nexec "$@"\n',
+    "sha256sum": 'exec shasum -a 256 "$@"\n',
+    "uv": "echo 'stub-package==0'\n",
+    "date": (
+        "if [[ ${1:-} == --iso-8601=seconds ]]; then\n"
+        "    exec /bin/date +%Y-%m-%dT%H:%M:%S%z\n"
+        "fi\n"
+        'exec /bin/date "$@"\n'
+    ),
+    "nvidia-smi": r"""
+case "$*" in
+  *query-compute-apps*)
+    [[ -e $STUB_GPU_BUSY ]] && echo "GPU-stub-prefill, 4242, python, 2000 MiB"
+    exit 0 ;;
+  *"uuid,memory.used --format=csv,noheader,nounits"*)
+    printf 'GPU-stub-prefill, 0\nGPU-stub-decode, 0\n' ;;
+  *-lms*)
+    echo 'timestamp, uuid, memory.used [MiB], utilization.gpu [%]'
+    while :; do
+      echo "2026/01/01 00:00:00.000, GPU-stub-prefill, 30000 MiB, 50 %"
+      echo "2026/01/01 00:00:00.000, GPU-stub-decode, 31000 MiB, 20 %"
+      sleep 0.2
+    done ;;
+  *) echo "stub nvidia-smi $*" ;;
+esac
+""",
+}
+
+SERVE = """#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "$1" in
+  prefill) port=8100 ;; decode) port=8200 ;; proxy) port=8192 ;;
+  *) exit 2 ;;
+esac
+exec "$STUB_PYTHON" -u tests/stub_pdd_server.py "$1" "$port"
+"""
+
+RESULTS = []
+
+
+def check(name, condition, detail=""):
+    RESULTS.append((name, bool(condition)))
+    print(
+        f"{'PASS' if condition else 'FAIL'}: {name}"
+        + (f" ({detail})" if detail else "")
+    )
+    return condition
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def executable(path, text):
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+class Harness:
+    def __init__(self, work, python):
+        self.work = work
+        self.python = python
+        self.repo = work / "repo"
+        self.root = self.repo / "research" / "prefill_pd"
+        self.bin = work / "bin"
+        self.busy = work / "gpu-busy"
+
+    # ----------------------------------------------------------------- setup
+    def git(self, *args, check=True):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=check,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def setup(self):
+        for rel in FILES:
+            dst = self.root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SRC / rel, dst)
+        executable(self.root / "scripts/serve-b0.sh", SERVE)
+        (self.root / "README.md").write_text("stub campaign repository\n")
+
+        gen = self.root / "workloads/generated"
+        gen.mkdir()
+        (gen / ".gitignore").write_text("*\n!.gitignore\n")
+        wl1 = [
+            {"id": f"user{u}", "conversations": [{"value": f"user {u} question {i}"}]}
+            for u in range(4)
+            for i in range(5)
+        ]
+        wl2 = [
+            {"id": f"doc{u}", "conversations": [{"value": f"long document {u} " * 20}]}
+            for u in range(6)
+        ]
+        lines = []
+        for name, data in (("wl1", wl1), ("wl2", wl2)):
+            path = gen / f"{name}.json"
+            path.write_text(json.dumps(data))
+            lines.append(f"{sha(path)}  generated/{name}.json\n")
+        (self.root / "workloads/dataset_checksums.sha256").write_text("".join(lines))
+
+        summary = {
+            "complete": True,
+            "seed": 0,
+            "expected_output_len": 16,
+            "workloads": {},
+        }
+        for w, ref in REFERENCE.items():
+            summary["workloads"][w] = {
+                "reference_qps": ref,
+                "throughput_req_s": ref,
+                "benchmark_qps": {f"{f:g}x": ref * f for f in FACTORS},
+            }
+        self.summary = self.work / "saturation-summary.json"
+        self.summary.write_text(json.dumps(summary, indent=2))
+
+        self.bin.mkdir()
+        for name, body in STUBS.items():
+            executable(self.bin / name, "#!/usr/bin/env bash\n" + body)
+        venv = self.repo / ".venv/bin"
+        venv.mkdir(parents=True)
+        executable(venv / "python", "#!/usr/bin/env bash\necho 0.0.0+stub\n")
+        (self.repo / ".gitignore").write_text(".venv/\n")
+
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.git("config", "user.email", "stub@example.invalid")
+        self.git("config", "user.name", "stub")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "infrastructure")
+        self.infra_commit = self.git("rev-parse", "HEAD")
+
+    def freeze(self, *extra):
+        return subprocess.run(
+            [
+                self.python,
+                str(self.root / "workloads/freeze_official_conditions.py"),
+                "--saturation-summary",
+                str(self.summary),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            cwd=self.work,
+        )
+
+    def env(self, **overrides):
+        env = dict(os.environ)
+        env.update(
+            PATH=f"{self.bin}:{env['PATH']}",
+            STUB_PYTHON=self.python,
+            STUB_GPU_BUSY=str(self.busy),
+            WORKLOAD_PYTHON=self.python,
+            MODEL="/stub/model",
+            BASELINE_COMMIT=BASELINE,
+            DTYPE="bfloat16",
+            MAX_MODEL_LEN="65536",
+            MAX_BATCHED_TOKENS="8192",
+            MAX_NUM_SEQS="64",
+            PREFILL_MAX_NUM_SEQS="64",
+            DECODE_MAX_NUM_SEQS="64",
+            GPU_MEMORY_UTILIZATION="0.90",
+            OUTPUT_LEN="16",
+            PREFILL_GPU="GPU-stub-prefill",
+            DECODE_GPU="GPU-stub-decode",
+            SERVER_STARTUP_TIMEOUT="30",
+            SERVER_POLL_INTERVAL="0.2",
+            GPU_IDLE_TIMEOUT="3",
+            BENCHMARK_TIMEOUT="120",
+            GPU_SAMPLE_INTERVAL_MS="200",
+            PREFILL_PORT="8100",
+            DECODE_PORT="8200",
+            PROXY_PORT="8192",
+            VLLM_LOGGING_LEVEL="INFO",
+            REPETITION="rep1",
+            EXPECTED_COMMIT=self.commit,
+        )
+        for key in (
+            "RUNS",
+            "PBS_JOBID",
+            "STUB_FAIL_EVERY",
+            "STUB_PREFILL_EXIT_FOR",
+            "STUB_PROXY_EXIT_AFTER",
+            "STUB_EAGER",
+        ):
+            env.pop(key, None)
+        env.update({k: str(v) for k, v in overrides.items()})
+        return env
+
+    def run(self, campaign, wait=True, **overrides):
+        cmd = ["bash", str(self.root / "scripts/run-b0-official.sh"), str(campaign)]
+        proc = subprocess.Popen(
+            cmd,
+            env=self.env(**overrides),
+            cwd=self.work,
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if not wait:
+            return proc
+        out, _ = proc.communicate(timeout=1800)
+        return proc.returncode, out
+
+    def analyze(self, *args):
+        return subprocess.run(
+            [
+                self.python,
+                str(self.root / "analysis/analyze_official.py"),
+                "--root",
+                str(self.root),
+                "--manifest",
+                str(self.root / "configs/official-conditions.json"),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    def manifest(self):
+        return json.loads((self.root / "configs/official-conditions.json").read_text())
+
+
+def ports_free():
+    for port in (8100, 8200, 8192):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return False
+    return True
+
+
+def attempts(campaign, run_id):
+    d = campaign / "runs" / run_id
+    return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+
+def runs_tsv(campaign):
+    rows = []
+    for job in sorted((campaign / "jobs").iterdir()):
+        lines = (job / "runs.tsv").read_text().splitlines()[1:]
+        rows.append([line.split("\t") for line in lines])
+    return rows
+
+
+# ---------------------------------------------------------------- scenarios
+
+
+def test_freeze(h):
+    r = h.freeze()
+    check("freeze writes manifest and 12 traces", r.returncode == 0, r.stderr[-300:])
+    m = h.manifest()
+    check("manifest has 12 conditions", len(m["conditions"]) == 12)
+    check(
+        "offered QPS is reference * factor, unrounded",
+        all(
+            c["offered_qps"] == REFERENCE[c["workload"]] * c["load_factor"]
+            for c in m["conditions"]
+        ),
+    )
+    orders = [m["run_order"][r]["conditions"] for r in m["repetitions"]]
+    check(
+        "each repetition order is a permutation of all 12 conditions",
+        all(sorted(o) == sorted(c["id"] for c in m["conditions"]) for o in orders),
+    )
+    check(
+        "repetition orders differ (independently shuffled)",
+        len({tuple(o) for o in orders}) == 3,
+    )
+    sums = (h.root / "workloads/official-traces/SHA256SUMS").read_text()
+    check(
+        "SHA256SUMS matches the trace files",
+        all(
+            sha(h.root / "workloads/official-traces" / line.split()[1])
+            == line.split()[0]
+            for line in sums.splitlines()
+        ),
+    )
+    check(
+        "manifest stores no campaign commit hash", h.infra_commit not in json.dumps(m)
+    )
+    r = h.freeze()
+    check(
+        "second freeze refuses to overwrite",
+        r.returncode != 0 and "Refusing to overwrite" in r.stderr,
+    )
+    r = h.freeze("--verify")
+    check(
+        "freeze --verify reproduces byte for byte",
+        r.returncode == 0 and "VERIFY OK" in r.stdout,
+    )
+
+    h.git("add", "-A")
+    h.git("commit", "-qm", "freeze official conditions")
+    h.commit = h.git("rev-parse", "HEAD")
+
+    trace = h.root / m["conditions"][0]["trace"]
+    original = trace.read_bytes()
+    trace.write_bytes(original.replace(b"0.0", b"0.5", 1))
+    r = h.freeze("--verify")
+    check(
+        "freeze --verify detects a tampered trace",
+        r.returncode == 1 and "VERIFY FAILED" in r.stdout,
+    )
+    trace.write_bytes(original)
+
+
+def test_commit_and_preflight(h, work):
+    m = h.manifest()
+    camp = work / "c-guard"
+    rc, out = h.run(camp, EXPECTED_COMMIT=h.infra_commit)
+    check("wrong EXPECTED_COMMIT is refused", rc != 0 and "!= EXPECTED_COMMIT" in out)
+    rc, out = h.run(camp, EXPECTED_COMMIT="abc123")
+    check("abbreviated EXPECTED_COMMIT is refused", rc != 0 and "40-character" in out)
+
+    readme = h.root / "README.md"
+    readme.write_text(readme.read_text() + "dirty\n")
+    rc, out = h.run(camp)
+    check("dirty tracked tree is refused", rc != 0 and "differ from HEAD" in out)
+    h.git("checkout", "--", ".")
+
+    rc, out = h.run(camp, GPU_MEMORY_UTILIZATION="0.85")
+    check(
+        "non-frozen B0 config is refused",
+        rc != 0 and "Frozen B0 configuration mismatch" in out,
+    )
+    rc, out = h.run(camp, RUNS="wl3-x1")
+    check("unknown condition ID is refused", rc != 0 and "unknown condition" in out)
+    rc, out = h.run(camp, REPETITION="rep9")
+    check("unknown repetition is refused", rc != 0 and "rep9" in out)
+
+    # A tampered trace committed at the expected commit still fails preflight.
+    trace = h.root / m["conditions"][3]["trace"]
+    original = trace.read_bytes()
+    trace.write_bytes(original.replace(b"0.0", b"0.25", 1))
+    h.git("commit", "-qam", "tamper")
+    rc, out = h.run(camp, EXPECTED_COMMIT=h.git("rev-parse", "HEAD"))
+    check(
+        "committed tampered trace fails preflight",
+        rc != 0 and "checksum mismatch" in out,
+    )
+    client = h.root / "workloads/benchmark_pdd.py"
+    h.git("reset", "-q", "--hard", h.commit)
+    client.write_text(client.read_text() + "\n")
+    h.git("commit", "-qam", "client drift")
+    rc, out = h.run(camp, EXPECTED_COMMIT=h.git("rev-parse", "HEAD"))
+    check("modified benchmark client fails preflight", rc != 0 and "drift" in out)
+    h.git("reset", "-q", "--hard", h.commit)
+    check("guard failures create no campaign directory", not camp.exists())
+
+
+def test_full_campaign(h, work, quick):
+    m = h.manifest()
+    camp = work / "c-full"
+    reps = m["repetitions"]
+    runs = {}
+    if quick:
+        runs = {"RUNS": " ".join(m["run_order"]["rep1"]["conditions"][:3])}
+    for i, rep in enumerate(reps):
+        rc, out = h.run(camp, REPETITION=rep, PBS_JOBID=f"job{i + 1}.stub", **runs)
+        check(f"{rep} job exits 0", rc == 0, out[-400:] if rc else "")
+    check("ports free after jobs", ports_free())
+
+    expected = [
+        f"{cid}-seed0-{rep}"
+        for rep in reps
+        for cid in m["run_order"][rep]["conditions"]
+        if not quick or cid in runs["RUNS"].split()
+    ]
+    rows = runs_tsv(camp)
+    executed = [r[0] for job in rows for r in job]
+    check("runs executed in the frozen per-repetition order", executed == expected)
+    check(
+        "every run has exactly one attempt",
+        all(
+            attempts(camp, rid) == [f"attempt-01-job{reps.index(rid[-4:]) + 1}.stub"]
+            for rid in expected
+        ),
+    )
+    trace_ok = all(
+        sha(camp / "runs" / rid / attempts(camp, rid)[0] / "arrivals.json")
+        == m["conditions"][
+            [c["id"] for c in m["conditions"]].index(rid.rsplit("-seed", 1)[0])
+        ]["trace_sha256"]
+        for rid in expected
+    )
+    check("every attempt used its frozen trace byte for byte", trace_ok)
+
+    r = h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "full-summary.json"),
+        *(["--allow-incomplete"] if quick else []),
+    )
+    s = json.loads((work / "full-summary.json").read_text())
+    if quick:
+        check(
+            "quick campaign is reported incomplete",
+            not s["complete"] and s["runs_selected"] == 9,
+        )
+    else:
+        check(
+            "36/36 runs selected and campaign complete",
+            r.returncode == 0 and s["complete"] and s["runs_selected"] == 36,
+        )
+        check(
+            "all 12 conditions aggregate over 3 repetitions",
+            all(
+                c["complete"] and c["achieved_throughput_req_s"]["n"] == 3
+                for c in s["conditions"]
+            ),
+        )
+    check(
+        "all requests succeeded is reported", s["all_requests_succeeded"] is (not quick)
+    )
+    sel = [run["selected"] for run in s["runs"] if run["selected"]]
+    check(
+        "offered, trace-realized, dispatch and achieved rates all reported",
+        all(
+            x["offered_qps"]
+            and x["trace_realized_qps"]
+            and x["dispatch_qps"]
+            and x["achieved_throughput_req_s"]
+            for x in sel
+        ),
+    )
+    check(
+        "KV capacity parsed from cache_config_info",
+        all(
+            x["workers"]["prefill"]["kv_capacity"]["kv_tokens"] == 9838 * 16
+            for x in sel
+        ),
+    )
+    check("runs CSV written", (work / "full-summary-runs.csv").exists())
+    r = h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "full-summary.json"),
+        "--allow-incomplete",
+    )
+    check(
+        "campaign report never overwrites",
+        r.returncode != 0 and "FileExists" in r.stderr,
+    )
+    r = h.analyze(
+        "--expected-commit",
+        h.infra_commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "wrong-commit.json"),
+        "--allow-incomplete",
+    )
+    s = json.loads((work / "wrong-commit.json").read_text())
+    check(
+        "report against a different commit selects nothing",
+        s["runs_selected"] == 0 and r.returncode == 0,
+    )
+    return camp
+
+
+def test_recovery(h, work):
+    camp = work / "c-recovery"
+    runs = "wl1-x1 wl2-x2"
+    rc, out = h.run(
+        camp, RUNS=runs, STUB_PREFILL_EXIT_FOR="wl1-x1", PBS_JOBID="r1.stub"
+    )
+    rid = "wl1-x1-seed0-rep1"
+    a1 = camp / "runs" / rid / "attempt-01-r1.stub"
+    v = json.loads((a1 / "validation.json").read_text())
+    check("crashed server makes the job exit non-zero", rc != 0)
+    check(
+        "crashed attempt is execution-invalid and marked INCOMPLETE",
+        not v["execution_valid"] and (a1 / "INCOMPLETE").exists(),
+        "; ".join(v["reasons"]),
+    )
+    check(
+        "other run in the same job is still valid",
+        json.loads(
+            (
+                camp / "runs/wl2-x2-seed0-rep1/attempt-01-r1.stub/validation.json"
+            ).read_text()
+        )["execution_valid"],
+    )
+    check("ports free after crash cleanup", ports_free())
+
+    rc, out = h.run(camp, RUNS=runs, PBS_JOBID="r2.stub")
+    rows = runs_tsv(camp)[1]
+    check("rerun exits 0", rc == 0, out[-400:] if rc else "")
+    check(
+        "rerun skips the run with a valid attempt",
+        ["wl2-x2-seed0-rep1", "attempt-01-r1.stub", "skipped-existing-valid", "-"]
+        in rows,
+    )
+    check(
+        "rerun adds attempt-02 and preserves attempt-01",
+        attempts(camp, rid) == ["attempt-01-r1.stub", "attempt-02-r2.stub"],
+    )
+
+    # A later, artificially better attempt must not displace the first valid one.
+    a2 = camp / "runs" / rid / "attempt-02-r2.stub"
+    a3 = camp / "runs" / rid / "attempt-03-manual"
+    shutil.copytree(a2, a3)
+    (a3 / "validation.json").unlink()
+    (a3 / "attempt.json").write_text(
+        json.dumps(
+            {
+                **json.loads((a2 / "attempt.json").read_text()),
+                "attempt": a3.name,
+                "job_id": "manual",
+            }
+        )
+    )
+    res = json.loads((a3 / "result.json").read_text())
+    res["duration"] /= 10
+    (a3 / "result.json").write_text(json.dumps(res))
+    r = h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "recovery.json"),
+        "--allow-incomplete",
+    )
+    run = next(
+        x
+        for x in json.loads((work / "recovery.json").read_text())["runs"]
+        if x["run_id"] == rid
+    )
+    statuses = [a["status"] for a in run["attempts"]]
+    check(
+        "first valid attempt selected, not the best",
+        run["selected_attempt"] == "attempt-02-r2.stub"
+        and statuses == ["execution-invalid", "selected", "valid-not-selected"],
+        statuses,
+    )
+    r = h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "recovery-strict.json"),
+    )
+    check(
+        "incomplete campaign report exits 1 without --allow-incomplete",
+        r.returncode == 1,
+    )
+
+
+def test_sigterm(h, work):
+    camp = work / "c-sigterm"
+    order = h.manifest()["run_order"]["rep1"]["conditions"]
+    first, later = sorted(("wl2-x0.25", "wl2-x0.5"), key=order.index)
+    proc = h.run(camp, wait=False, RUNS=f"{first} {later}", PBS_JOBID="t1.stub")
+    rid = f"{first}-seed0-rep1"
+    cmd_file = camp / "runs" / rid / "attempt-01-t1.stub" / "benchmark-command.sh"
+    deadline = time.time() + 60
+    while not cmd_file.exists() and time.time() < deadline:
+        time.sleep(0.2)
+    time.sleep(0.3)
+    os.kill(proc.pid, signal.SIGTERM)
+    out, _ = proc.communicate(timeout=120)
+    a1 = cmd_file.parent
+    check("SIGTERM stops the job with exit 143", proc.returncode == 143, out[-300:])
+    check(
+        "interrupted attempt marked INCOMPLETE without FINISHED",
+        (a1 / "INCOMPLETE").exists() and not (a1 / "FINISHED").exists(),
+    )
+    check(
+        "job records the interruption", (camp / "jobs/t1.stub/interrupted.txt").exists()
+    )
+    time.sleep(1)
+    check("no stub server survives SIGTERM", ports_free())
+    check("later run was not started", not (camp / f"runs/{later}-seed0-rep1").exists())
+    rc, out = h.run(camp, RUNS=f"{first} {later}", PBS_JOBID="t2.stub")
+    check("resubmission completes both runs", rc == 0, out[-300:] if rc else "")
+    check(
+        "interrupted attempt preserved beside the new one",
+        attempts(camp, rid) == ["attempt-01-t1.stub", "attempt-02-t2.stub"],
+    )
+
+
+def test_request_failures(h, work):
+    camp = work / "c-failures"
+    rid = "wl1-x2-seed0-rep1"
+    rc, out = h.run(camp, RUNS="wl1-x2", STUB_FAIL_EVERY=3, PBS_JOBID="f1.stub")
+    v = json.loads(
+        (camp / "runs" / rid / "attempt-01-f1.stub/validation.json").read_text()
+    )
+    check(
+        "run with request failures is execution-valid",
+        rc == 0 and v["execution_valid"],
+        "; ".join(v["reasons"]),
+    )
+    check(
+        "completion rate below 1 recorded with failure count",
+        v["completion_rate"] < 1
+        and v["failed_requests"] == 20 // 3
+        and "request_failures" in v["flags"],
+    )
+    check(
+        "latency computed over successful requests only",
+        v["ttft_ms"]["n"] == v["successful_requests"] == 20 - 20 // 3,
+    )
+    check(
+        "throughput counts successful requests only",
+        abs(v["achieved_throughput_req_s"] * v["duration_s"] - v["successful_requests"])
+        < 1e-6,
+    )
+    rc, out = h.run(camp, RUNS="wl1-x2", PBS_JOBID="f2.stub")
+    check(
+        "valid overload run is not rerun",
+        rc == 0 and attempts(camp, rid) == ["attempt-01-f1.stub"],
+    )
+    h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "failures.json"),
+        "--allow-incomplete",
+    )
+    s = json.loads((work / "failures.json").read_text())
+    check(
+        "campaign reports request failures separately from completeness",
+        s["runs_with_request_failures"] == [rid] and not s["all_requests_succeeded"],
+    )
+
+
+def test_invalid_executions(h, work):
+    camp = work / "c-invalid"
+    rc, out = h.run(camp, RUNS="wl1-x0.5", STUB_EAGER=1, PBS_JOBID="e1.stub")
+    v = json.loads(
+        (
+            camp / "runs/wl1-x0.5-seed0-rep1/attempt-01-e1.stub/validation.json"
+        ).read_text()
+    )
+    check(
+        "eager-mode workers make the attempt invalid",
+        rc != 0 and any("enforce_eager=True" in x for x in v["reasons"]),
+    )
+
+    rc, out = h.run(camp, RUNS="wl1-x3", STUB_PROXY_EXIT_AFTER=5, PBS_JOBID="p1.stub")
+    a = camp / "runs/wl1-x3-seed0-rep1/attempt-01-p1.stub"
+    check(
+        "proxy crash during benchmark makes the attempt invalid",
+        rc != 0
+        and (a / "INCOMPLETE").exists()
+        and "exited during the benchmark" in (a / "console.log").read_text(),
+    )
+    check("ports free after proxy crash", ports_free())
+
+    h.busy.touch()
+    rc, out = h.run(camp, RUNS="wl2-x1", PBS_JOBID="g1.stub")
+    h.busy.unlink()
+    a = camp / "runs/wl2-x1-seed0-rep1/attempt-01-g1.stub"
+    check(
+        "busy GPU prevents the run and marks it INCOMPLETE",
+        rc != 0 and (a / "INCOMPLETE").exists() and not (a / "prefill.log").exists(),
+    )
+
+
+def test_posthoc_tamper(h, work, full):
+    rid = "wl1-x1-seed0-rep2"
+    src = (
+        next((full / "runs" / rid).iterdir())
+        if (full / "runs" / rid).exists()
+        else None
+    )
+    if src is None:
+        rid = "wl1-x1-seed0-rep1"
+        src = next((work / "c-recovery/runs" / rid).glob("attempt-02-*"))
+    for name, mutate, reason in (
+        (
+            "arrivals",
+            lambda d: (d / "arrivals.json").write_text("[]\n"),
+            "frozen trace",
+        ),
+        ("tokens", lambda d: _edit_result(d, "output_tokens", 15), "output length"),
+        ("index", lambda d: _edit_result(d, "request_index", 0), "exactly once"),
+        (
+            "commit",
+            lambda d: (d / "git-commit.txt").write_text("0" * 40 + "\n"),
+            "commit",
+        ),
+    ):
+        dst = work / "c-tamper" / "runs" / rid / f"attempt-01-{name}"
+        shutil.copytree(src, dst)
+        (dst / "validation.json").unlink(missing_ok=True)
+        mutate(dst)
+        r = h.analyze("--expected-commit", h.commit, "--validate-attempt", str(dst))
+        check(
+            f"post-hoc {name} tampering detected",
+            r.returncode == 1 and reason in r.stdout,
+            r.stdout.splitlines()[1:2],
+        )
+
+
+def _edit_result(d, key, value):
+    data = json.loads((d / "result.json").read_text())
+    data["results"][1][key] = value
+    (d / "result.json").write_text(json.dumps(data))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workdir", type=Path, required=True)
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="3 conditions per repetition instead of all 12",
+    )
+    parser.add_argument(
+        "--python", default=os.environ.get("WORKLOAD_PYTHON", sys.executable)
+    )
+    args = parser.parse_args()
+    if not ports_free():
+        raise SystemExit("Ports 8100/8200/8192 must be free")
+    args.workdir.mkdir()
+    work = args.workdir.resolve()
+    h = Harness(work, args.python)
+    h.setup()
+    test_freeze(h)
+    test_commit_and_preflight(h, work)
+    full = test_full_campaign(h, work, args.quick)
+    test_recovery(h, work)
+    test_sigterm(h, work)
+    test_request_failures(h, work)
+    test_invalid_executions(h, work)
+    test_posthoc_tamper(h, work, full)
+    failed = [name for name, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
+    for name in failed:
+        print(f"  FAILED: {name}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

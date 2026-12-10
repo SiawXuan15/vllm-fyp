@@ -1,5 +1,10 @@
 # Experimental Design
 
+> **Superseded for B0 benchmarking.** This is the original research plan.
+> The workloads, load levels and procedure actually used are defined in
+> [baseline.md](baseline.md), [saturation.md](saturation.md) and
+> [official-b0.md](official-b0.md).
+
 ## Project
 
 Optimizations on Prefill Tasks in PD Disaggregation
