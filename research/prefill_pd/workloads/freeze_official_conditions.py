@@ -6,8 +6,9 @@
 Writes the 12 timed arrival traces (WL1/WL2 x 0.25x-4x, seed 0), their
 SHA-256 checksums and the campaign manifest. QPS values are the unrounded
 ``benchmark_qps`` floats of the authoritative saturation summary. Nothing is
-overwritten. ``--verify`` regenerates everything in memory and compares it
-byte for byte with the committed files.
+overwritten: an existing trace is kept only if it is byte-identical. ``--verify``
+regenerates everything in memory and compares it byte for byte with the
+committed files.
 
 The manifest deliberately contains no hash of the commit that will contain
 it; the expected campaign commit is supplied at job submission.
@@ -25,8 +26,10 @@ from request_arrivals import generate_arrivals
 WORKLOADS_DIR = Path(__file__).resolve().parent
 ROOT = WORKLOADS_DIR.parent
 
-CAMPAIGN = "b0-official-seed0"
-SCHEMA_VERSION = 1
+# v2: research proxy with keepalive_expiry=2.0. The pre-fix campaign
+# (b0-official-seed0, schema 1) is preserved in git history at 87d007ab69.
+CAMPAIGN = "b0-official-seed0-v2"
+SCHEMA_VERSION = 2
 SEED = 0
 OUTPUT_LEN = 16
 WARMUP = {
@@ -54,8 +57,16 @@ B0_CONFIG = {
     "chunked_prefill": True,
     "scheduling_policy": "fcfs",
     "kv_connector": "NixlConnector",
+    "proxy": "proxy/research_proxy.py",
+    "proxy_keepalive_expiry_s": 2.0,
+    "server_keepalive_timeout_s": 5,
 }
-CODE_FILES = ("workloads/request_arrivals.py", "workloads/benchmark_pdd.py")
+CODE_FILES = (
+    "workloads/request_arrivals.py",
+    "workloads/benchmark_pdd.py",
+    "proxy/research_proxy.py",
+    "scripts/serve-b0.sh",
+)
 TRACE_DIR = "workloads/official-traces"
 MANIFEST = "configs/official-conditions.json"
 
@@ -180,8 +191,9 @@ def build(root, summary_path):
         "description": (
             "Official B0 benchmark: WL1/WL2 x 6 load factors x 3 repetitions. "
             "Offered QPS = B0 saturated throughput x load factor, shared by "
-            "B0, E1, E2 and E3. The expected campaign commit is supplied at "
-            "submission, not stored here."
+            "B0, E1, E2 and E3. Proxy: upstream toy proxy with HTTPX "
+            "keepalive_expiry=2.0 s (below the 5 s server keep-alive). The "
+            "expected campaign commit is supplied at submission, not stored here."
         ),
         "seed": SEED,
         "output_len": OUTPUT_LEN,
@@ -194,7 +206,7 @@ def build(root, summary_path):
             w: {"sha256": datasets[w][1], "requests": len(datasets[w][0])}
             for w in WORKLOADS
         },
-        "code_sha256": {rel: sha256_file(ROOT / rel) for rel in CODE_FILES},
+        "code_sha256": {rel: sha256_file(root / rel) for rel in CODE_FILES},
         "source": source,
         "conditions": conditions,
     }
@@ -251,13 +263,20 @@ def main():
         print(f"VERIFY OK: manifest and {len(traces)} traces reproduce byte for byte")
         return
 
-    existing = [rel for rel in [*outputs, MANIFEST] if (root / rel).exists()]
-    if existing:
-        raise SystemExit(f"Refusing to overwrite: {', '.join(existing)}")
+    # Existing traces are reused only if byte-identical; nothing is overwritten.
+    existing = [rel for rel in outputs if (root / rel).exists()]
+    conflicts = [rel for rel in existing if (root / rel).read_bytes() != outputs[rel]]
+    if (root / MANIFEST).exists():
+        conflicts.append(MANIFEST)
+    if conflicts:
+        raise SystemExit(f"Refusing to overwrite: {', '.join(conflicts)}")
     (root / TRACE_DIR).mkdir(parents=True, exist_ok=True)
     for rel, data in outputs.items():
-        with open(root / rel, "xb") as f:
-            f.write(data)
+        if rel not in existing:
+            with open(root / rel, "xb") as f:
+                f.write(data)
+    if existing:
+        print(f"Kept {len(existing)} existing byte-identical trace files")
     with open(manifest_path, "xb") as f:
         f.write(manifest_bytes(manifest))
     for c in manifest["conditions"]:

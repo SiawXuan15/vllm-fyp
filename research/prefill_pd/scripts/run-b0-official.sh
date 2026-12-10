@@ -56,19 +56,38 @@ source "$SCRIPTS/b0-common.sh"
 # Attempt (child process): one run on fresh servers.
 # ---------------------------------------------------------------------------
 
+# Log sizes just before servers are stopped. Anything later in a log comes
+# from the orderly shutdown and is never classified as a runtime error.
+mark_shutdown() {
+    local out="$1" name sep=""
+    [[ -e $out/log-offsets-at-shutdown.json ]] && return 0
+    {
+        printf '{'
+        for name in prefill.log decode.log proxy.log; do
+            [[ -e $out/$name ]] || continue
+            printf '%s"%s": %s' "$sep" "$name" "$(wc -c < "$out/$name" | tr -d ' ')"
+            sep=", "
+        done
+        printf '}\n'
+    } > "$out/log-offsets-at-shutdown.json"
+}
+
 run_attempt() {
     local out="$1" cid="$2" workload="$3" trace="$4"
     local prefill_pid decode_pid proxy_pid
 
+    ATTEMPT_OUT="$out"
     exec > >(tee -a "$out/console.log") 2>&1
 
+    # Runs after run_attempt returns, so it must not use its locals.
     # shellcheck disable=SC2329  # invoked via trap
     on_exit() {
         local rc=$?
         trap - EXIT
+        mark_shutdown "$ATTEMPT_OUT"
         cleanup || rc=1
-        if (( rc != 0 )) && [[ ! -e $out/FINISHED ]]; then
-            touch "$out/INCOMPLETE"
+        if (( rc != 0 )) && [[ ! -e $ATTEMPT_OUT/FINISHED ]]; then
+            touch "$ATTEMPT_OUT/INCOMPLETE"
         fi
         exit "$rc"
     }
@@ -171,6 +190,7 @@ PY
     "$WORKLOAD_PYTHON" "$ROOT/analysis/analyze_results.py" \
         --results "$out/result.json" > "$out/analysis.txt"
 
+    mark_shutdown "$out"
     cleanup
     check_ports
     wait_gpus_idle "$out/gpu-state-after-cleanup.csv"
@@ -203,6 +223,11 @@ fi
 }
 [[ $PREFILL_GPU == GPU-* && $DECODE_GPU == GPU-* && $PREFILL_GPU != "$DECODE_GPU" ]] || {
     echo 'PREFILL_GPU and DECODE_GPU must be distinct GPU UUIDs' >&2
+    exit 1
+}
+# The proxy keep-alive (2 s) must stay below vLLM's server keep-alive (5 s).
+[[ ${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-5} == 5 ]] || {
+    echo 'VLLM_HTTP_TIMEOUT_KEEP_ALIVE must be unset or 5 (frozen server keep-alive)' >&2
     exit 1
 }
 for tool in uv setsid timeout nvidia-smi curl sha256sum; do
@@ -257,8 +282,32 @@ PLAN="$("$WORKLOAD_PYTHON" "$ANALYZE" --manifest "$MANIFEST" --root "$ROOT" \
     --preflight --repetition "$REPETITION" --runs ${RUNS:-})"
 [[ -n $PLAN ]] || { echo 'Empty run plan' >&2; exit 1; }
 SEED="$("$WORKLOAD_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["seed"])' "$MANIFEST")"
+CAMPAIGN="$("$WORKLOAD_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["campaign"])' "$MANIFEST")"
 
-[[ -d $1 ]] || mkdir "$1"
+# One campaign per root, so results from different campaigns (e.g. before and
+# after the proxy fix) can never be mixed. The root's name is the campaign ID.
+[[ $(basename "$1") == "$CAMPAIGN" ]] || {
+    echo "CAMPAIGN_ROOT must be named $CAMPAIGN (got $(basename "$1"))" >&2
+    exit 1
+}
+if [[ -d $1 ]]; then
+    [[ -e $1/campaign.json ]] || {
+        echo "$1 exists without campaign.json; refusing to mix campaigns" >&2
+        exit 1
+    }
+    "$WORKLOAD_PYTHON" - "$1/campaign.json" "$CAMPAIGN" <<'PY'
+import json
+import sys
+
+found = json.load(open(sys.argv[1])).get("campaign")
+if found != sys.argv[2]:
+    raise SystemExit(f"Campaign root belongs to {found!r}, not {sys.argv[2]!r}")
+PY
+else
+    mkdir "$1"
+    printf '{"campaign": "%s", "created": "%s"}\n' \
+        "$CAMPAIGN" "$(date --iso-8601=seconds)" > "$1/campaign.json"
+fi
 CAMPAIGN_ROOT="$(cd "$1" && pwd)"
 JOB_ID="${PBS_JOBID:-local-$(date +%Y%m%dT%H%M%S)-$$}"
 JOB_DIR="$CAMPAIGN_ROOT/jobs/$JOB_ID"
@@ -274,7 +323,7 @@ CONFIG_NAMES=(
     UCX_TLS UCX_NET_DEVICES
     OUTPUT_LEN WARMUP_OUTPUT_LEN ARRIVAL_MODE
     VLLM_LOGGING_LEVEL SERVER_STARTUP_TIMEOUT SERVER_POLL_INTERVAL
-    GPU_IDLE_TIMEOUT BENCHMARK_TIMEOUT
+    GPU_IDLE_TIMEOUT BENCHMARK_TIMEOUT VLLM_HTTP_TIMEOUT_KEEP_ALIVE
     GPU_SAMPLE_INTERVAL_MS PREFILL_PORT DECODE_PORT PROXY_PORT
     REPETITION EXPECTED_COMMIT
 )

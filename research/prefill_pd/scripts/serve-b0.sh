@@ -21,7 +21,8 @@ case "${1:-}" in
   decode) gpu=${DECODE_GPU:?}; port=8200; side=5601; role=kv_consumer
     max_seqs=${DECODE_MAX_NUM_SEQS:-${MAX_NUM_SEQS:?}} ;;
   proxy)
-    exec .venv/bin/python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+    # Upstream toy proxy + keepalive_expiry=2.0 (docs/official-b0.md §10).
+    exec .venv/bin/python research/prefill_pd/proxy/research_proxy.py \
       --port 8192 --prefiller-hosts localhost --prefiller-ports 8100 \
       --decoder-hosts localhost --decoder-ports 8200 ;;
   *) echo 'Usage: bash serve-b0.sh prefill|decode|proxy' >&2; exit 2 ;;

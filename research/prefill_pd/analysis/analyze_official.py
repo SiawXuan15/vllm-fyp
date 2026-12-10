@@ -37,6 +37,7 @@ from analyze_bottlenecks import (  # noqa: E402
     metrics,
     worker,
 )
+from error_classification import classify_attempt  # noqa: E402
 
 ATTEMPT = re.compile(r"^attempt-(\d+)-(.+)$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -181,6 +182,9 @@ def worker_metrics(attempt, role, cfg, gpu):
         "nixl_transfers": d["nixl_transfers"],
         "nixl_bytes": d["nixl_bytes"],
         "nixl_failed": d["nixl_failed"],
+        "nixl_failed_notifications": delta(
+            before, after, "nixl_num_failed_notifications_total"
+        ),
         "nixl_expired": d["nixl_expired"],
         "nixl_late_notifications": d["nixl_late_notifications"],
         "nixl_xfer_time_mean_s": d["nixl_xfer_time_seconds_mean"],
@@ -217,6 +221,20 @@ def compiled_mode_problems(attempt):
         elif "enforce_eager=False" not in text:
             problems.append(f"{role} log does not confirm enforce_eager=False")
     return problems
+
+
+def proxy_config_problems(attempt, manifest):
+    expected = manifest["b0_config"].get("proxy_keepalive_expiry_s")
+    if expected is None:
+        return []
+    log = attempt / "proxy.log"
+    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+        if line.startswith("PD_PROXY_CONFIG "):
+            found = json.loads(line[len("PD_PROXY_CONFIG ") :])
+            if found.get("keepalive_expiry_s") != expected:
+                return [f"proxy keepalive_expiry_s={found.get('keepalive_expiry_s')}"]
+            return []
+    return ["proxy log does not confirm the research proxy configuration"]
 
 
 def validate_attempt(attempt, manifest, expected_commit, traces):
@@ -294,6 +312,7 @@ def validate_attempt(attempt, manifest, expected_commit, traces):
         if not (attempt / name).exists():
             reasons.append(f"missing {name}")
     reasons += compiled_mode_problems(attempt)
+    reasons += proxy_config_problems(attempt, manifest)
 
     result_path = attempt / "result.json"
     if not result_path.exists():
@@ -343,14 +362,13 @@ def validate_attempt(attempt, manifest, expected_commit, traces):
         role: worker_metrics(attempt, role, cfg, gpu) for role in ("prefill", "decode")
     }
 
+    classification = classify_attempt(attempt, [r.get("error") for r in failed])
     flags = []
     if failed:
         flags.append("request_failures")
     if lag_p99 is not None and lag_p99 > DISPATCH_LAG_LIMIT_S:
         flags.append("client_limited")
-    for role, m in roles.items():
-        if m and ((m["nixl_failed"] or 0) > 0 or (m["nixl_expired"] or 0) > 0):
-            flags.append(f"{role}_nixl_errors")
+    flags += classification["classes"]
 
     record.update(
         {
@@ -388,6 +406,7 @@ def validate_attempt(attempt, manifest, expected_commit, traces):
             # Latency over successful requests only; n is the sample count.
             **{f"{m}_ms": percentiles([r.get(m) for r in successful]) for m in METRICS},
             "workers": roles,
+            "failure_classification": classification,
         }
     )
     return record
@@ -472,6 +491,16 @@ def flat(record):
         ):
             row[f"{role}_{k}"] = (w or {}).get(k)
         row[f"{role}_kv_tokens"] = ((w or {}).get("kv_capacity") or {}).get("kv_tokens")
+    fc = record.get("failure_classification") or {}
+    row["proxy_transport_errors"] = (fc.get("proxy") or {}).get("transport")
+    row["proxy_decode_leg_errors"] = (fc.get("proxy") or {}).get("decode_total")
+    row["kv_expired_requests"] = (fc.get("kv_lease_expiry") or {}).get(
+        "expired_requests"
+    )
+    row["nixl_transfer_failures"] = (fc.get("nixl_transfer_failures") or {}).get(
+        "total"
+    )
+    row["client_error_categories"] = json.dumps(fc.get("client_errors") or {})
     row["flags"] = ";".join(record.get("flags", []))
     row["reasons"] = ";".join(record.get("reasons", []))
     return row
@@ -657,6 +686,12 @@ def main():
             )
         raise SystemExit(0 if rec["execution_valid"] else 1)
 
+    marker = args.campaign_root / "campaign.json"
+    found = json.loads(marker.read_text()).get("campaign") if marker.exists() else None
+    if found != manifest["campaign"]:
+        raise SystemExit(
+            f"Campaign root belongs to {found!r}, not {manifest['campaign']!r}"
+        )
     summary = campaign(args.campaign_root, manifest, args.expected_commit, traces)
     output = args.output or args.campaign_root / "official-summary.json"
     write_exclusive(output, json.dumps(summary, indent=2) + "\n")

@@ -1,7 +1,7 @@
 {
-  "campaign": "b0-official-seed0",
-  "schema_version": 1,
-  "description": "Official B0 benchmark: WL1/WL2 x 6 load factors x 3 repetitions. Offered QPS = B0 saturated throughput x load factor, shared by B0, E1, E2 and E3. The expected campaign commit is supplied at submission, not stored here.",
+  "campaign": "b0-official-seed0-v2",
+  "schema_version": 2,
+  "description": "Official B0 benchmark: WL1/WL2 x 6 load factors x 3 repetitions. Offered QPS = B0 saturated throughput x load factor, shared by B0, E1, E2 and E3. Proxy: upstream toy proxy with HTTPX keepalive_expiry=2.0 s (below the 5 s server keep-alive). The expected campaign commit is supplied at submission, not stored here.",
   "seed": 0,
   "output_len": 16,
   "warmup": {
@@ -89,7 +89,10 @@
     "prefix_caching": true,
     "chunked_prefill": true,
     "scheduling_policy": "fcfs",
-    "kv_connector": "NixlConnector"
+    "kv_connector": "NixlConnector",
+    "proxy": "proxy/research_proxy.py",
+    "proxy_keepalive_expiry_s": 2.0,
+    "server_keepalive_timeout_s": 5
   },
   "datasets": {
     "wl1": {
@@ -103,7 +106,9 @@
   },
   "code_sha256": {
     "workloads/request_arrivals.py": "51627029df2cc3b391338c4be05cbbf8c626369413282b4466eac92e9c3af97a",
-    "workloads/benchmark_pdd.py": "cbfd8db0ab0172615dea37b291588313479cea71d741611271797b90b37d3e98"
+    "workloads/benchmark_pdd.py": "cbfd8db0ab0172615dea37b291588313479cea71d741611271797b90b37d3e98",
+    "proxy/research_proxy.py": "ad253f3276fda51667d16eb894ada0b7ce0d461fd1dd3e75dbc8337cc95a64f0",
+    "scripts/serve-b0.sh": "0112d69f27e3cec919e7977cf8487ff70d0afa02a34437ebccad48168fdefdb0"
   },
   "source": {
     "saturation_summary": "/Users/siawxuan/b0-saturation-summary.json",

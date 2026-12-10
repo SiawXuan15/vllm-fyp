@@ -6,6 +6,11 @@ This campaign measures compiled B0 (unmodified vLLM PD disaggregation) on
 WL1 and WL2 at six load levels with three repetitions, for 36 runs in total.
 Its outputs are the B0 reference numbers for later comparison with E1–E3.
 
+The current campaign is **`b0-official-seed0-v2`**. It replaces
+`b0-official-seed0`, whose rep1 was affected by an HTTP keep-alive race in the
+upstream toy proxy. Those rep1 results are kept as preliminary pre-fix
+measurements and are never mixed with v2 (§10).
+
 Scope:
 
 - **Compiled B0 only.** Workers use vLLM's default `torch.compile` and CUDA
@@ -129,10 +134,15 @@ creating any output, the driver checks that:
    are unmodified;
 2. the B0 configuration matches the manifest, including
    `GPU_MEMORY_UTILIZATION=0.90`, `DTYPE=bfloat16` and `BASELINE_COMMIT`;
-3. in preflight, the traces, the client and generator code, and the datasets
-   match their manifest checksums;
+3. in preflight, the traces, the client and generator code, the research proxy
+   and the launcher (`serve-b0.sh`), and the datasets match their manifest
+   checksums;
 4. the ports and GPU UUIDs are correct, and the soft open-file limit is at
-   least 4096. The runner raises the soft limit but never lowers it.
+   least 4096. The runner raises the soft limit but never lowers it;
+5. `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` is unset or 5, so the proxy's 2 s keep-alive
+   stays below the server's;
+6. `CAMPAIGN_ROOT` is named after the manifest's campaign ID, and an existing
+   root carries a matching `campaign.json` (§10.3).
 
 Each run is executed in a child process, as follows:
 
@@ -143,7 +153,8 @@ Each run is executed in a child process, as follows:
 4. Copy the frozen trace and verify its SHA-256 again.
 5. Capture metrics, start GPU sampling and run the benchmark.
 6. Check that all three servers are still alive.
-7. Capture metrics again, clean up, and confirm the GPUs are idle.
+7. Capture metrics again, record the log sizes
+   (`log-offsets-at-shutdown.json`), clean up, and confirm the GPUs are idle.
 8. Write `FINISHED`.
 
 On failure or SIGTERM, all server process groups are terminated, and the
@@ -152,7 +163,8 @@ attempt is marked `INCOMPLETE`.
 ### 4.1 Layout and attempts
 
 ```text
-CAMPAIGN_ROOT/
+CAMPAIGN_ROOT/            named b0-official-seed0-v2
+  campaign.json           campaign ID, written when the root is created
   jobs/<PBS_JOBID>/       commit, status, config, environment, GPU inventory,
                           host + nofile limits, manifest copy, plan.tsv,
                           runs.tsv, campaign-status.{json,txt,csv}, FINISHED
@@ -172,7 +184,8 @@ Each attempt directory contains:
   `dataset-checksums.txt` and `code-sha256.json`;
 - `arrivals.json`, `benchmark-command.sh`, `result.json`, `benchmark.log` and
   `analysis.txt`;
-- worker and proxy logs, `console.log` and `warmup.json`;
+- worker and proxy logs, `log-offsets-at-shutdown.json`, `console.log` and
+  `warmup.json`;
 - metrics before and after the benchmark;
 - GPU samples, plus GPU state at four points;
 - timestamps and `benchmark-exit-code.txt`;
@@ -203,7 +216,9 @@ following:
 - every successful request produced exactly 16 tokens;
 - the warm-up returned 128 tokens;
 - metrics and GPU-idle snapshots exist;
-- both worker logs show `enforce_eager=False`.
+- both worker logs show `enforce_eager=False`;
+- the proxy log shows `PD_PROXY_CONFIG` with `keepalive_expiry_s` equal to
+  the manifest's value (2.0).
 
 **Request success** is the completion rate of an execution-valid run.
 
@@ -230,7 +245,15 @@ Flags do not affect validity but are reported:
 
 - `request_failures`;
 - `client_limited`: the P99 of `request_sent − actual_arrival` exceeds 1 s;
-- `{prefill,decode}_nixl_errors`: failed or expired NIXL transfers.
+- failure classes from §10.2: `proxy_transport_error`,
+  `proxy_upstream_error`, `kv_lease_expiry_potentially_explained_by_proxy`,
+  `kv_lease_expiry_unexplained`, `nixl_transfer_failure` and
+  `request_failure_unattributed`.
+
+The pre-fix analyzer's single `{prefill,decode}_nixl_errors` flag combined
+lease expiry with transfer failures. It has been replaced by these classes.
+The underlying metrics (`nixl_failed`, `nixl_expired`,
+`nixl_late_notifications` and the rest) are still reported unchanged.
 
 ## 6. Report
 
@@ -259,7 +282,13 @@ Per-run worker indicators:
 - preemptions;
 - queue, prefill and decode times;
 - local and external prefix-cache hit ratios;
-- NIXL transfers, bytes, transfer time, and failed or expired counts.
+- NIXL transfers, bytes, transfer time, and failed, failed-notification or
+  expired counts.
+
+Each run also carries a `failure_classification` (§10.2). Its counts appear
+in the runs CSV as `proxy_transport_errors`, `proxy_decode_leg_errors`,
+`kv_expired_requests`, `nixl_transfer_failures` and
+`client_error_categories`.
 
 ## 7. Running on NSCC
 
@@ -277,12 +306,17 @@ git add research/prefill_pd/configs/official-conditions.json \
 git commit -s -m "Freeze official B0 benchmark conditions"
 ```
 
+To regenerate the manifest after a provenance change, as for v2, delete it
+and run the freeze again. Existing traces are reused only if they are
+byte-identical; otherwise the freeze refuses.
+
 ### 7.2 Verify and submit
 
 On NSCC, after `git pull`:
 
 ```bash
 cd $HOME/fyp/vllm-fyp
+# official.env must set CAMPAIGN_ROOT=$HOME/fyp/results/b0-official-seed0-v2
 cp research/prefill_pd/configs/official.env.example $HOME/fyp/official.env
 $HOME/.venvs/prefill-workloads/bin/python \
     research/prefill_pd/workloads/freeze_official_conditions.py --verify \
@@ -321,7 +355,9 @@ confirmed.
 ## 8. Testing
 
 `tests/run_official_regression.py` runs the real freeze, runner and analyzer
-against CPU stub servers. See [tests/README.md](../tests/README.md).
+against CPU stub servers. `tests/test_research_proxy.py` and
+`tests/test_error_classification.py` cover the proxy fix and failure
+attribution. See [tests/README.md](../tests/README.md).
 
 ## 9. Limitations
 
@@ -332,3 +368,102 @@ against CPU stub servers. See [tests/README.md](../tests/README.md).
 - Compiled B0 is not a matched baseline for an eager E1 (§1).
 - SIGTERM cleanup is immediate only during the benchmark, as described in
   [saturation.md](saturation.md) §7.
+- The saturation calibration used the upstream toy proxy (§10.4).
+
+## 10. Proxy keep-alive fix (campaign v2)
+
+### 10.1 Cause
+
+During rep1 of `b0-official-seed0`, some requests failed intermittently with
+HTTP transport errors at the proxy. The evidence pointed to a keep-alive race
+on the decode leg. The code confirms that it is possible:
+
+- `vllm serve` passes `timeout_keep_alive=VLLM_HTTP_TIMEOUT_KEEP_ALIVE`
+  (default 5 s) to uvicorn. The server closes an idle connection after 5 s.
+- The toy proxy
+  (`tests/v1/kv_connector/nixl_integration/toy_proxy_server.py`) creates both
+  HTTPX pools with `Limits(max_connections=None,
+  max_keepalive_connections=None)`. `keepalive_expiry` therefore keeps the
+  HTTPX default of **5.0 s**, equal to the server timeout.
+- httpcore checks whether a pooled connection is still readable before reusing
+  it, which normally catches a connection the server has already closed. When
+  the server is busy, however, uvloop runs due timers before it polls I/O. The
+  server can then close a connection whose next request has already been sent.
+  The proxy sees `httpx.ReadError` or `RemoteProtocolError`. On the decode leg
+  the response has already started, so the client receives a truncated stream.
+- The prefill KV of that request is never fetched. Its NIXL lease expires
+  after `kv_lease_duration` (default 30 s) and is counted in
+  `nixl_num_kv_expired_reqs`. This is not a NIXL transfer failure.
+
+`tests/reproduce_keepalive_race.py` reproduces the race locally. It uses a
+uvloop server with `timeout_keep_alive=5` and periodic event-loop stalls, and
+clients reuse idle connections after 4.90–5.00 s. In four local runs on the
+Mac, the toy proxy's limits failed 23, 72, 30 and 63 times out of 600, all
+with `httpx.ReadError`. `keepalive_expiry=2.0` failed 0 out of 600 every
+time. This shows the mechanism exists; it does not prove that it caused every
+rep1 failure.
+
+### 10.2 Fix and failure attribution
+
+- **Research proxy.** `proxy/research_proxy.py` is a copy of the upstream toy
+  proxy; it records the upstream SHA-256. The only behavioral change is
+  `keepalive_expiry=2.0` on both the prefill and decode HTTPX clients. Every
+  other client and pool setting is unchanged, and a test compares them with
+  the upstream proxy field by field. There are no retries.
+- **Upstream files unchanged.** The upstream proxy and the vLLM source are
+  unchanged. `serve-b0.sh` now starts the research proxy, and both files are
+  in the manifest's `code_sha256`.
+- **Proxy logging.** The proxy logs its configuration once (`PD_PROXY_CONFIG`)
+  and writes one `PD_PROXY_ERROR` JSON line per failed upstream call. Each
+  line records the leg, the kind (`transport`, `http_status` or `other`), the
+  exception type and the HTTP status. The error is then re-raised as before.
+- **Failure attribution.** `analysis/error_classification.py` keeps three
+  sources apart:
+    - **proxy errors**, from `PD_PROXY_ERROR` lines, per leg. For pre-fix logs
+    from the upstream proxy, errors are counted from its tracebacks, with
+    leg-level detail only;
+    - **KV lease expiry**, from `nixl_num_kv_expired_reqs` and
+    "Releasing expired KV blocks". When the expiry count is at most the
+    number of decode-leg proxy errors, it is reported as *potentially*
+    explained by them (`potentially_explained_by_decode_proxy_errors`).
+    That is a comparison of counts. It is consistent with causation but
+    does not prove it without request-level correlation;
+    - **NIXL transfer failures**, from `nixl_num_failed_transfers` plus
+    `nixl_num_failed_notifications`.
+
+  Client errors are also grouped, for example as `truncated_stream`,
+  `http_status` or `connection`.
+- **Validity policy unchanged.** Failure classes are reported flags only. A
+  run with proxy transport errors remains execution-valid if it meets §5. It
+  is reported with its completion rate and classes, and it is never rerun
+  selectively.
+- **Runtime and shutdown windows.** The runner records each log's size just
+  before stopping the servers. Errors after that point come from the orderly
+  shutdown. They are reported as `shutdown_log_errors` and never count as
+  runtime errors or crashes. For older attempts without offsets, the first
+  "Shutting down" line marks the boundary, and the window is reported as
+  `inferred`. A runtime crash is still defined by the liveness check after
+  the benchmark.
+
+### 10.3 Campaign separation
+
+- **Root naming.** The manifest's campaign ID is now `b0-official-seed0-v2`
+  (schema 2). The runner accepts only a `CAMPAIGN_ROOT` with that name.
+- **Marker file.** A new root gets a `campaign.json` marker. An existing root
+  without the marker, or with a different campaign, is refused by the runner
+  and by the report.
+- **Pre-fix results.** `$HOME/fyp/results/b0-official-seed0` is left
+  untouched as preliminary pre-fix data. Its manifest, schema 1, remains in
+  git history at `87d007ab69`.
+- **Unchanged conditions.** The frozen QPS grid, the 12 seed-0 traces (still
+  byte-identical, with the same `SHA256SUMS`), the run orders, the datasets
+  and the B0 server configuration are all unchanged. Only the manifest's
+  campaign ID, schema, description, proxy fields and code provenance changed.
+
+### 10.4 Saturation calibration
+
+The saturation runs used the upstream toy proxy. All six runs completed 100%
+of their requests, so no failed request affected the reference QPS. Apart from
+the race, the keep-alive setting only changes how often the proxy opens a
+new localhost connection, which costs well under a millisecond. The reference
+is therefore used unchanged.

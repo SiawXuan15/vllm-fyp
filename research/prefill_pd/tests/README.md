@@ -60,5 +60,35 @@ Covered:
     - Changes to the arrival trace, output tokens, request indices or the
     commit invalidate an attempt.
 
+- **Campaign separation**
+    - A root with the pre-fix name, an existing root without `campaign.json`,
+    or a root of another campaign is refused by the runner and the report.
+    - A changed `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` is refused.
+    - A proxy without the 2.0 s keep-alive makes the attempt invalid.
+- **Failure attribution**
+    - Decode-leg proxy transport errors are counted per leg, and the KV lease
+    expiry is reported as potentially explained by them (count-based, not
+    causal). Neither is reported as a NIXL failure.
+    - A valid run with proxy transport errors stays execution-valid and is not
+    rerun.
+        - NIXL transfer failures are reported separately, and lease expiry without
+    proxy errors is reported as unexplained.
+        - Every stub server prints errors on SIGTERM. These count only as
+    `shutdown_log_errors`, never as runtime errors; an injected crash does
+    count as a runtime error.
+
+Unit tests:
+
+```bash
+# Proxy fix: keepalive_expiry=2.0 on both legs; all other client and pool
+# settings identical to the upstream toy proxy; error lines; no retries.
+.venv/bin/python -m unittest research/prefill_pd/tests/test_research_proxy.py
+# Failure attribution and runtime/shutdown log windows.
+$WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_error_classification.py
+```
+
+`reproduce_keepalive_race.py` demonstrates the race and the fix. It is a
+probabilistic demonstration, not a pass/fail test (docs/official-b0.md §10.1).
+
 The stub servers exercise the control flow and validation logic only. They
 say nothing about vLLM performance.

@@ -31,13 +31,16 @@ FILES = (
     "scripts/b0-common.sh",
     "analysis/analyze_official.py",
     "analysis/analyze_bottlenecks.py",
+    "analysis/error_classification.py",
     "analysis/analyze_results.py",
     "workloads/request_arrivals.py",
     "workloads/benchmark_pdd.py",
     "workloads/freeze_official_conditions.py",
     "configs/official.env.example",
+    "proxy/research_proxy.py",
     "tests/stub_pdd_server.py",
 )
+CAMPAIGN = "b0-official-seed0-v2"
 BASELINE = "b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0"
 FACTORS = (0.25, 0.5, 1, 2, 3, 4)
 REFERENCE = {"wl1": 40.0, "wl2": 8.0}
@@ -231,12 +234,18 @@ class Harness:
             "STUB_PREFILL_EXIT_FOR",
             "STUB_PROXY_EXIT_AFTER",
             "STUB_EAGER",
+            "STUB_PROXY_TRANSPORT_EVERY",
+            "STUB_KV_EXPIRED",
+            "STUB_NIXL_FAILED",
+            "STUB_PROXY_KEEPALIVE",
+            "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         ):
             env.pop(key, None)
         env.update({k: str(v) for k, v in overrides.items()})
         return env
 
     def run(self, campaign, wait=True, **overrides):
+        Path(campaign).parent.mkdir(parents=True, exist_ok=True)
         cmd = ["bash", str(self.root / "scripts/run-b0-official.sh"), str(campaign)]
         proc = subprocess.Popen(
             cmd,
@@ -339,6 +348,37 @@ def test_freeze(h):
         r.returncode == 0 and "VERIFY OK" in r.stdout,
     )
 
+    check(
+        "manifest is the v2 campaign with proxy and launcher provenance",
+        m["campaign"] == CAMPAIGN
+        and {"proxy/research_proxy.py", "scripts/serve-b0.sh"} <= set(m["code_sha256"])
+        and m["b0_config"]["proxy_keepalive_expiry_s"] == 2.0,
+    )
+    manifest = h.root / "configs/official-conditions.json"
+    frozen = manifest.read_bytes()
+    manifest.unlink()
+    r = h.freeze()
+    check(
+        "refreeze keeps byte-identical traces and reproduces the manifest",
+        r.returncode == 0
+        and "Kept 13 existing" in r.stdout
+        and manifest.read_bytes() == frozen,
+        r.stderr[-200:],
+    )
+    trace = h.root / m["conditions"][5]["trace"]
+    original = trace.read_bytes()
+    trace.write_bytes(original + b" ")
+    manifest.unlink()
+    r = h.freeze()
+    check(
+        "refreeze refuses a trace that differs",
+        r.returncode != 0
+        and "Refusing to overwrite" in r.stderr
+        and not manifest.exists(),
+    )
+    trace.write_bytes(original)
+    manifest.write_bytes(frozen)
+
     h.git("add", "-A")
     h.git("commit", "-qm", "freeze official conditions")
     h.commit = h.git("rev-parse", "HEAD")
@@ -356,7 +396,7 @@ def test_freeze(h):
 
 def test_commit_and_preflight(h, work):
     m = h.manifest()
-    camp = work / "c-guard"
+    camp = work / "c-guard" / CAMPAIGN
     rc, out = h.run(camp, EXPECTED_COMMIT=h.infra_commit)
     check("wrong EXPECTED_COMMIT is refused", rc != 0 and "!= EXPECTED_COMMIT" in out)
     rc, out = h.run(camp, EXPECTED_COMMIT="abc123")
@@ -400,7 +440,7 @@ def test_commit_and_preflight(h, work):
 
 def test_full_campaign(h, work, quick):
     m = h.manifest()
-    camp = work / "c-full"
+    camp = work / "c-full" / CAMPAIGN
     reps = m["repetitions"]
     runs = {}
     if quick:
@@ -466,6 +506,27 @@ def test_full_campaign(h, work, quick):
         "all requests succeeded is reported", s["all_requests_succeeded"] is (not quick)
     )
     sel = [run["selected"] for run in s["runs"] if run["selected"]]
+    fcs = [x["failure_classification"] for x in sel]
+    check(
+        "clean runs carry no failure classes or flags", all(not x["flags"] for x in sel)
+    )
+    check(
+        "log windows recorded at shutdown for every role",
+        all(set(f["log_window"].values()) == {"recorded"} for f in fcs),
+    )
+    check(
+        "noisy server shutdown is not counted as a runtime error",
+        all(set(f["runtime_log_errors"].values()) == {0} for f in fcs)
+        and all(min(f["shutdown_log_errors"].values()) > 0 for f in fcs),
+    )
+    check(
+        "every attempt confirms the research proxy keep-alive",
+        all(
+            "PD_PROXY_CONFIG"
+            in (camp / "runs" / x["run_id"] / x["attempt"] / "proxy.log").read_text()
+            for x in sel
+        ),
+    )
     check(
         "offered, trace-realized, dispatch and achieved rates all reported",
         all(
@@ -515,7 +576,7 @@ def test_full_campaign(h, work, quick):
 
 
 def test_recovery(h, work):
-    camp = work / "c-recovery"
+    camp = work / "c-recovery" / CAMPAIGN
     runs = "wl1-x1 wl2-x2"
     rc, out = h.run(
         camp, RUNS=runs, STUB_PREFILL_EXIT_FOR="wl1-x1", PBS_JOBID="r1.stub"
@@ -524,6 +585,10 @@ def test_recovery(h, work):
     a1 = camp / "runs" / rid / "attempt-01-r1.stub"
     v = json.loads((a1 / "validation.json").read_text())
     check("crashed server makes the job exit non-zero", rc != 0)
+    check(
+        "crash error is counted in the runtime log window",
+        v["failure_classification"]["runtime_log_errors"]["prefill"] >= 1,
+    )
     check(
         "crashed attempt is execution-invalid and marked INCOMPLETE",
         not v["execution_valid"] and (a1 / "INCOMPLETE").exists(),
@@ -605,7 +670,7 @@ def test_recovery(h, work):
 
 
 def test_sigterm(h, work):
-    camp = work / "c-sigterm"
+    camp = work / "c-sigterm" / CAMPAIGN
     order = h.manifest()["run_order"]["rep1"]["conditions"]
     first, later = sorted(("wl2-x0.25", "wl2-x0.5"), key=order.index)
     proc = h.run(camp, wait=False, RUNS=f"{first} {later}", PBS_JOBID="t1.stub")
@@ -638,7 +703,7 @@ def test_sigterm(h, work):
 
 
 def test_request_failures(h, work):
-    camp = work / "c-failures"
+    camp = work / "c-failures" / CAMPAIGN
     rid = "wl1-x2-seed0-rep1"
     rc, out = h.run(camp, RUNS="wl1-x2", STUB_FAIL_EVERY=3, PBS_JOBID="f1.stub")
     v = json.loads(
@@ -686,7 +751,7 @@ def test_request_failures(h, work):
 
 
 def test_invalid_executions(h, work):
-    camp = work / "c-invalid"
+    camp = work / "c-invalid" / CAMPAIGN
     rc, out = h.run(camp, RUNS="wl1-x0.5", STUB_EAGER=1, PBS_JOBID="e1.stub")
     v = json.loads(
         (
@@ -708,6 +773,16 @@ def test_invalid_executions(h, work):
     )
     check("ports free after proxy crash", ports_free())
 
+    rc, out = h.run(camp, RUNS="wl2-x3", STUB_PROXY_KEEPALIVE=5.0, PBS_JOBID="k1.stub")
+    v = json.loads(
+        (camp / "runs/wl2-x3-seed0-rep1/attempt-01-k1.stub/validation.json").read_text()
+    )
+    check(
+        "proxy without the keep-alive fix makes the attempt invalid",
+        rc != 0 and "proxy keepalive_expiry_s=5.0" in v["reasons"],
+        v["reasons"],
+    )
+
     h.busy.touch()
     rc, out = h.run(camp, RUNS="wl2-x1", PBS_JOBID="g1.stub")
     h.busy.unlink()
@@ -715,6 +790,135 @@ def test_invalid_executions(h, work):
     check(
         "busy GPU prevents the run and marks it INCOMPLETE",
         rc != 0 and (a / "INCOMPLETE").exists() and not (a / "prefill.log").exists(),
+    )
+
+
+def test_campaign_isolation(h, work):
+    base = work / "c-iso"
+    rc, out = h.run(base / "b0-official-seed0", RUNS="wl1-x1")
+    check(
+        "pre-fix campaign root name is refused",
+        rc != 0
+        and "must be named" in out
+        and not (base / "b0-official-seed0").exists(),
+    )
+    unmarked = base / "a" / CAMPAIGN
+    (unmarked / "runs").mkdir(parents=True)
+    rc, out = h.run(unmarked, RUNS="wl1-x1")
+    check(
+        "existing root without campaign.json is refused",
+        rc != 0 and "without campaign.json" in out,
+    )
+    other = base / "b" / CAMPAIGN
+    other.mkdir(parents=True)
+    (other / "campaign.json").write_text('{"campaign": "b0-official-seed0"}')
+    rc, out = h.run(other, RUNS="wl1-x1")
+    check("root of another campaign is refused", rc != 0 and "belongs to" in out)
+    rc, out = h.run(
+        base / "c" / CAMPAIGN, RUNS="wl1-x1", VLLM_HTTP_TIMEOUT_KEEP_ALIVE=2
+    )
+    check(
+        "changed server keep-alive is refused",
+        rc != 0 and "VLLM_HTTP_TIMEOUT_KEEP_ALIVE" in out,
+    )
+    check(
+        "no runs written by refused jobs",
+        not any(any((base / x / CAMPAIGN / "runs").glob("*")) for x in ("b", "c")),
+    )
+    r = h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(other),
+        "--output",
+        str(work / "iso.json"),
+        "--allow-incomplete",
+    )
+    check(
+        "report refuses a root of another campaign",
+        r.returncode != 0 and "belongs to" in r.stderr,
+    )
+
+
+def test_failure_classification(h, work):
+    camp = work / "c-class" / CAMPAIGN
+
+    def validation(cid, job):
+        a = camp / "runs" / f"{cid}-seed0-rep1" / f"attempt-01-{job}"
+        return json.loads((a / "validation.json").read_text())
+
+    rc, out = h.run(
+        camp,
+        RUNS="wl1-x2",
+        STUB_PROXY_TRANSPORT_EVERY=4,
+        STUB_KV_EXPIRED=5,
+        PBS_JOBID="k1.stub",
+    )
+    v = validation("wl1-x2", "k1.stub")
+    fc = v["failure_classification"]
+    check(
+        "proxy transport failure run stays execution-valid",
+        rc == 0 and v["execution_valid"],
+        "; ".join(v["reasons"]),
+    )
+    check(
+        "decode-leg transport errors classified as proxy transport errors",
+        fc["proxy"]["transport"] == 5
+        and fc["proxy"]["by_leg"]["decode"] == {"transport": 5}
+        and fc["client_errors"] == {"truncated_stream": 5},
+        json.dumps(fc["proxy"]),
+    )
+    check(
+        "KV lease expiry potentially explained by proxy errors, not NIXL",
+        "kv_lease_expiry_potentially_explained_by_proxy" in v["flags"]
+        and "nixl_transfer_failure" not in v["flags"]
+        and fc["kv_lease_expiry"]["log_events"] == {"prefill:kv_lease_expired": 5},
+        v["flags"],
+    )
+    rc, out = h.run(camp, RUNS="wl1-x2", PBS_JOBID="k1b.stub")
+    check(
+        "valid run with proxy transport failures is not rerun",
+        rc == 0
+        and [p.name for p in (camp / "runs/wl1-x2-seed0-rep1").iterdir()]
+        == ["attempt-01-k1.stub"],
+    )
+
+    rc, out = h.run(camp, RUNS="wl1-x3", STUB_NIXL_FAILED=2, PBS_JOBID="k2.stub")
+    v = validation("wl1-x3", "k2.stub")
+    check(
+        "NIXL transfer failures classified separately",
+        v["flags"] == ["nixl_transfer_failure"]
+        and v["failure_classification"]["nixl_transfer_failures"]["total"] == 2,
+        v["flags"],
+    )
+
+    rc, out = h.run(camp, RUNS="wl1-x4", STUB_KV_EXPIRED=3, PBS_JOBID="k3.stub")
+    v = validation("wl1-x4", "k3.stub")
+    check(
+        "lease expiry without proxy errors is unexplained",
+        v["flags"] == ["kv_lease_expiry_unexplained"],
+        v["flags"],
+    )
+
+    h.analyze(
+        "--expected-commit",
+        h.commit,
+        "--campaign-root",
+        str(camp),
+        "--output",
+        str(work / "class.json"),
+        "--allow-incomplete",
+    )
+    header = (work / "class-runs.csv").read_text().splitlines()[0].split(",")
+    check(
+        "runs CSV carries the classification columns",
+        {
+            "proxy_transport_errors",
+            "kv_expired_requests",
+            "nixl_transfer_failures",
+            "prefill_nixl_failed",
+        }
+        <= set(header),
     )
 
 
@@ -727,7 +931,7 @@ def test_posthoc_tamper(h, work, full):
     )
     if src is None:
         rid = "wl1-x1-seed0-rep1"
-        src = next((work / "c-recovery/runs" / rid).glob("attempt-02-*"))
+        src = next((work / "c-recovery" / CAMPAIGN / "runs" / rid).glob("attempt-02-*"))
     for name, mutate, reason in (
         (
             "arrivals",
@@ -785,6 +989,8 @@ def main():
     test_sigterm(h, work)
     test_request_failures(h, work)
     test_invalid_executions(h, work)
+    test_campaign_isolation(h, work)
+    test_failure_classification(h, work)
     test_posthoc_tamper(h, work, full)
     failed = [name for name, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

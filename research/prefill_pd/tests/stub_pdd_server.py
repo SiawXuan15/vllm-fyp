@@ -15,10 +15,19 @@ Failure injection (environment, read at startup):
                              B0_RUN_ID starts with ID
   STUB_PROXY_EXIT_AFTER=N    proxy exits after N benchmark requests
   STUB_EAGER=1               workers log enforce_eager=True
+  STUB_PROXY_TRANSPORT_EVERY=K  proxy logs a decode-leg transport error and
+                             truncates the stream for every Kth request
+  STUB_KV_EXPIRED=N          prefill reports N expired KV leases during the run
+  STUB_NIXL_FAILED=N         decode reports N failed NIXL transfers
+  STUB_PROXY_KEEPALIVE=S     keepalive_expiry_s in the proxy config line (2.0)
+
+On SIGTERM every role prints vLLM/uvicorn-style shutdown errors, as real
+servers often do, before exiting; they must not count as runtime errors.
 """
 
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -30,6 +39,10 @@ FAIL_EVERY = int(os.environ.get("STUB_FAIL_EVERY", "0"))
 PROXY_EXIT_AFTER = int(os.environ.get("STUB_PROXY_EXIT_AFTER", "0"))
 EXIT_FOR = os.environ.get("STUB_PREFILL_EXIT_FOR", "")
 EAGER = os.environ.get("STUB_EAGER") == "1"
+TRANSPORT_EVERY = int(os.environ.get("STUB_PROXY_TRANSPORT_EVERY", "0"))
+KV_EXPIRED = int(os.environ.get("STUB_KV_EXPIRED", "0"))
+NIXL_FAILED = int(os.environ.get("STUB_NIXL_FAILED", "0"))
+KEEPALIVE = float(os.environ.get("STUB_PROXY_KEEPALIVE", "2.0"))
 LOCK = threading.Lock()
 STATE = {"requests": 0, "scrapes": 0}
 COUNTERS = {
@@ -37,7 +50,9 @@ COUNTERS = {
     "vllm:prefix_cache_hits_total": 0.0,
     "vllm:num_preemptions_total": 0.0,
     "vllm:nixl_num_failed_transfers_total": 0.0,
+    "vllm:nixl_num_failed_notifications_total": 0.0,
     "vllm:nixl_num_kv_expired_reqs_total": 0.0,
+    "vllm:nixl_num_notifications_after_expiry_total": 0.0,
 }
 
 
@@ -70,7 +85,11 @@ class Handler(BaseHTTPRequestHandler):
                 ]
                 lines += [f'{k}{{engine="0"}} {v}' for k, v in COUNTERS.items()]
                 STATE["scrapes"] += 1
+                first = STATE["scrapes"] == 1
             self._send(200, ("\n".join(lines) + "\n").encode(), "text/plain")
+            if first:
+                # Counters move only after the "before" scrape.
+                inject_counters()
             if ROLE == "prefill" and EXIT_FOR and RUN_ID.startswith(EXIT_FOR):
                 threading.Timer(0.1, crash).start()
         else:
@@ -99,6 +118,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
+        if TRANSPORT_EVERY and n % TRANSPORT_EVERY == 0:
+            self._event({"choices": [{"text": " x"}]})
+            record = {
+                "leg": "decode",
+                "kind": "transport",
+                "type": "ReadError",
+                "status": None,
+                "request_id": f"stub-{n}",
+                "detail": "",
+            }
+            log(f"PD_PROXY_ERROR {json.dumps(record)}")
+            log("ERROR:    Exception in ASGI application")
+            return
         if FAIL_EVERY and n % FAIL_EVERY == 0:
             self._event({"error": {"message": "stub injected failure"}})
             self.wfile.write(b"data: [DONE]\n\n")
@@ -118,6 +150,27 @@ class Handler(BaseHTTPRequestHandler):
     def _event(self, obj):
         self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
         self.wfile.flush()
+
+
+def inject_counters():
+    with LOCK:
+        if ROLE == "prefill" and KV_EXPIRED:
+            COUNTERS["vllm:nixl_num_kv_expired_reqs_total"] += KV_EXPIRED
+            for i in range(KV_EXPIRED):
+                log(
+                    f"WARNING Releasing expired KV blocks for request stub-{i} which "
+                    "were retrieved by 0 remote worker(s) before lease expired."
+                )
+        if ROLE == "decode" and NIXL_FAILED:
+            COUNTERS["vllm:nixl_num_failed_transfers_total"] += NIXL_FAILED
+
+
+def shutdown(*_):
+    log("INFO:     Shutting down")
+    log("ERROR [core.py] EngineCore encountered an issue during shutdown")
+    log("Traceback (most recent call last):")
+    log("httpx.ReadError")
+    os._exit(0)
 
 
 def crash():
@@ -146,6 +199,10 @@ def worker_logs():
 
 
 if __name__ == "__main__":
-    if ROLE != "proxy":
+    signal.signal(signal.SIGTERM, shutdown)
+    if ROLE == "proxy":
+        config = {"keepalive_expiry_s": KEEPALIVE, "retries": 0}
+        log(f"PD_PROXY_CONFIG {json.dumps(config)}")
+    else:
         threading.Thread(target=worker_logs, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
