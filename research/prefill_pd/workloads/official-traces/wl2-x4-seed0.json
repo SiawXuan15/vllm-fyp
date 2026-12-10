@@ -1,0 +1,302 @@
+[
+  {
+    "request_index": 12,
+    "user_id": "12",
+    "arrival_time": 0.0
+  },
+  {
+    "request_index": 33,
+    "user_id": "33",
+    "arrival_time": 0.9709498372020209
+  },
+  {
+    "request_index": 29,
+    "user_id": "29",
+    "arrival_time": 2.5031584421153616
+  },
+  {
+    "request_index": 36,
+    "user_id": "36",
+    "arrival_time": 3.629470887011367
+  },
+  {
+    "request_index": 44,
+    "user_id": "44",
+    "arrival_time": 4.589839416029577
+  },
+  {
+    "request_index": 42,
+    "user_id": "42",
+    "arrival_time": 5.2621067612351355
+  },
+  {
+    "request_index": 47,
+    "user_id": "47",
+    "arrival_time": 6.528638843964789
+  },
+  {
+    "request_index": 5,
+    "user_id": "5",
+    "arrival_time": 7.230759928391965
+  },
+  {
+    "request_index": 7,
+    "user_id": "7",
+    "arrival_time": 9.943412042142437
+  },
+  {
+    "request_index": 50,
+    "user_id": "50",
+    "arrival_time": 13.987533835831687
+  },
+  {
+    "request_index": 55,
+    "user_id": "55",
+    "arrival_time": 14.577518030984933
+  },
+  {
+    "request_index": 58,
+    "user_id": "58",
+    "arrival_time": 16.491537686176287
+  },
+  {
+    "request_index": 23,
+    "user_id": "23",
+    "arrival_time": 17.409783963227483
+  },
+  {
+    "request_index": 27,
+    "user_id": "27",
+    "arrival_time": 18.43387403964447
+  },
+  {
+    "request_index": 28,
+    "user_id": "28",
+    "arrival_time": 21.603688403451624
+  },
+  {
+    "request_index": 59,
+    "user_id": "59",
+    "arrival_time": 21.69358295670466
+  },
+  {
+    "request_index": 0,
+    "user_id": "0",
+    "arrival_time": 21.804797457828148
+  },
+  {
+    "request_index": 1,
+    "user_id": "1",
+    "arrival_time": 21.829716235678664
+  },
+  {
+    "request_index": 41,
+    "user_id": "41",
+    "arrival_time": 24.010412882852844
+  },
+  {
+    "request_index": 38,
+    "user_id": "38",
+    "arrival_time": 25.847437363213842
+  },
+  {
+    "request_index": 14,
+    "user_id": "14",
+    "arrival_time": 28.336577043660846
+  },
+  {
+    "request_index": 15,
+    "user_id": "15",
+    "arrival_time": 33.02766524849702
+  },
+  {
+    "request_index": 51,
+    "user_id": "51",
+    "arrival_time": 34.986023095678455
+  },
+  {
+    "request_index": 46,
+    "user_id": "46",
+    "arrival_time": 35.741103765954975
+  },
+  {
+    "request_index": 20,
+    "user_id": "20",
+    "arrival_time": 37.59124514472749
+  },
+  {
+    "request_index": 35,
+    "user_id": "35",
+    "arrival_time": 37.7448092285387
+  },
+  {
+    "request_index": 10,
+    "user_id": "10",
+    "arrival_time": 38.99093423145446
+  },
+  {
+    "request_index": 45,
+    "user_id": "45",
+    "arrival_time": 39.17970112713186
+  },
+  {
+    "request_index": 11,
+    "user_id": "11",
+    "arrival_time": 42.71083202226316
+  },
+  {
+    "request_index": 3,
+    "user_id": "3",
+    "arrival_time": 43.61096548352049
+  },
+  {
+    "request_index": 17,
+    "user_id": "17",
+    "arrival_time": 44.26434417785169
+  },
+  {
+    "request_index": 57,
+    "user_id": "57",
+    "arrival_time": 44.639219620837245
+  },
+  {
+    "request_index": 21,
+    "user_id": "21",
+    "arrival_time": 46.45485861738203
+  },
+  {
+    "request_index": 4,
+    "user_id": "4",
+    "arrival_time": 47.197926107151275
+  },
+  {
+    "request_index": 40,
+    "user_id": "40",
+    "arrival_time": 48.2231164335904
+  },
+  {
+    "request_index": 49,
+    "user_id": "49",
+    "arrival_time": 48.24625768435122
+  },
+  {
+    "request_index": 9,
+    "user_id": "9",
+    "arrival_time": 49.41912180691911
+  },
+  {
+    "request_index": 34,
+    "user_id": "34",
+    "arrival_time": 50.57443745122271
+  },
+  {
+    "request_index": 53,
+    "user_id": "53",
+    "arrival_time": 51.745065406199295
+  },
+  {
+    "request_index": 39,
+    "user_id": "39",
+    "arrival_time": 55.256060102629704
+  },
+  {
+    "request_index": 6,
+    "user_id": "6",
+    "arrival_time": 56.65310508154415
+  },
+  {
+    "request_index": 43,
+    "user_id": "43",
+    "arrival_time": 57.196628091203394
+  },
+  {
+    "request_index": 18,
+    "user_id": "18",
+    "arrival_time": 57.897545312484766
+  },
+  {
+    "request_index": 8,
+    "user_id": "8",
+    "arrival_time": 59.35677118650723
+  },
+  {
+    "request_index": 52,
+    "user_id": "52",
+    "arrival_time": 59.432550515846025
+  },
+  {
+    "request_index": 13,
+    "user_id": "13",
+    "arrival_time": 60.773200181927486
+  },
+  {
+    "request_index": 37,
+    "user_id": "37",
+    "arrival_time": 62.128105240443524
+  },
+  {
+    "request_index": 22,
+    "user_id": "22",
+    "arrival_time": 62.416272356914455
+  },
+  {
+    "request_index": 30,
+    "user_id": "30",
+    "arrival_time": 62.58466439662842
+  },
+  {
+    "request_index": 19,
+    "user_id": "19",
+    "arrival_time": 63.04698987074771
+  },
+  {
+    "request_index": 25,
+    "user_id": "25",
+    "arrival_time": 63.59854468687239
+  },
+  {
+    "request_index": 31,
+    "user_id": "31",
+    "arrival_time": 64.62872847557571
+  },
+  {
+    "request_index": 32,
+    "user_id": "32",
+    "arrival_time": 65.33305175765146
+  },
+  {
+    "request_index": 16,
+    "user_id": "16",
+    "arrival_time": 70.76744306200618
+  },
+  {
+    "request_index": 2,
+    "user_id": "2",
+    "arrival_time": 70.8987555917096
+  },
+  {
+    "request_index": 26,
+    "user_id": "26",
+    "arrival_time": 71.18459841759062
+  },
+  {
+    "request_index": 56,
+    "user_id": "56",
+    "arrival_time": 71.39920918136941
+  },
+  {
+    "request_index": 48,
+    "user_id": "48",
+    "arrival_time": 72.69085260736544
+  },
+  {
+    "request_index": 24,
+    "user_id": "24",
+    "arrival_time": 73.04718459803648
+  },
+  {
+    "request_index": 54,
+    "user_id": "54",
+    "arrival_time": 73.81325986450476
+  }
+]

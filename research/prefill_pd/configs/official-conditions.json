@@ -1,0 +1,278 @@
+{
+  "campaign": "b0-official-seed0",
+  "schema_version": 1,
+  "description": "Official B0 benchmark: WL1/WL2 x 6 load factors x 3 repetitions. Offered QPS = B0 saturated throughput x load factor, shared by B0, E1, E2 and E3. The expected campaign commit is supplied at submission, not stored here.",
+  "seed": 0,
+  "output_len": 16,
+  "warmup": {
+    "prompt": "Explain the properties of a triangle.",
+    "max_tokens": 128,
+    "temperature": 0,
+    "ignore_eos": true,
+    "stream": false
+  },
+  "load_factors": [
+    0.25,
+    0.5,
+    1,
+    2,
+    3,
+    4
+  ],
+  "repetitions": [
+    "rep1",
+    "rep2",
+    "rep3"
+  ],
+  "run_order": {
+    "rep1": {
+      "order_seed": 1,
+      "conditions": [
+        "wl2-x0.5",
+        "wl2-x4",
+        "wl1-x0.25",
+        "wl2-x1",
+        "wl1-x4",
+        "wl2-x0.25",
+        "wl1-x2",
+        "wl2-x3",
+        "wl1-x3",
+        "wl1-x0.5",
+        "wl2-x2",
+        "wl1-x1"
+      ]
+    },
+    "rep2": {
+      "order_seed": 2,
+      "conditions": [
+        "wl2-x2",
+        "wl2-x4",
+        "wl1-x2",
+        "wl1-x3",
+        "wl2-x0.5",
+        "wl2-x0.25",
+        "wl2-x1",
+        "wl1-x1",
+        "wl1-x4",
+        "wl2-x3",
+        "wl1-x0.5",
+        "wl1-x0.25"
+      ]
+    },
+    "rep3": {
+      "order_seed": 3,
+      "conditions": [
+        "wl1-x0.5",
+        "wl2-x0.5",
+        "wl2-x3",
+        "wl1-x0.25",
+        "wl2-x0.25",
+        "wl2-x4",
+        "wl1-x3",
+        "wl1-x4",
+        "wl1-x1",
+        "wl2-x1",
+        "wl2-x2",
+        "wl1-x2"
+      ]
+    }
+  },
+  "b0_config": {
+    "baseline_commit": "b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0",
+    "dtype": "bfloat16",
+    "max_model_len": 65536,
+    "max_num_batched_tokens": 8192,
+    "prefill_max_num_seqs": 64,
+    "decode_max_num_seqs": 64,
+    "gpu_memory_utilization": "0.90",
+    "execution_mode": "vLLM default compilation and CUDA graphs (no --enforce-eager)",
+    "prefix_caching": true,
+    "chunked_prefill": true,
+    "scheduling_policy": "fcfs",
+    "kv_connector": "NixlConnector"
+  },
+  "datasets": {
+    "wl1": {
+      "sha256": "c962e2096397b00be3687fbec2b949d7339eb85f402c991916d28967721eaaee",
+      "requests": 1000
+    },
+    "wl2": {
+      "sha256": "6790ca48332b9d38c939a541c3935015053087896c58839920596a25d6779e89",
+      "requests": 60
+    }
+  },
+  "code_sha256": {
+    "workloads/request_arrivals.py": "51627029df2cc3b391338c4be05cbbf8c626369413282b4466eac92e9c3af97a",
+    "workloads/benchmark_pdd.py": "cbfd8db0ab0172615dea37b291588313479cea71d741611271797b90b37d3e98"
+  },
+  "source": {
+    "saturation_summary": "/Users/siawxuan/b0-saturation-summary.json",
+    "saturation_summary_sha256": "6f5afa328c287dc10b9c917c28b7a2486de0f791cd7d154c87cfb960a0a311cb",
+    "reference_qps": {
+      "wl1": 23.487637330418057,
+      "wl2": 0.2049216338653951
+    },
+    "saturation_throughput_req_s": {
+      "wl1": {
+        "n": 3,
+        "mean": 23.487637330418057,
+        "std": 0.016578976241158522,
+        "min": 23.47709789660508,
+        "max": 23.50674730398334
+      },
+      "wl2": {
+        "n": 3,
+        "mean": 0.2049216338653951,
+        "std": 5.3040229336528596e-05,
+        "min": 0.2048701896355244,
+        "max": 0.20497613764702696
+      }
+    }
+  },
+  "conditions": [
+    {
+      "id": "wl1-x0.25",
+      "workload": "wl1",
+      "load_factor": 0.25,
+      "load_label": "0.25x",
+      "offered_qps": 5.871909332604514,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x0.25-seed0.json",
+      "trace_sha256": "65c24d0286181070614096b96886eb86403d6f13f2bfa8c4c891100ccd9dee2c",
+      "trace_span_s": 185.30806816592525,
+      "trace_realized_qps": 5.391022689338563
+    },
+    {
+      "id": "wl1-x0.5",
+      "workload": "wl1",
+      "load_factor": 0.5,
+      "load_label": "0.5x",
+      "offered_qps": 11.743818665209028,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x0.5-seed0.json",
+      "trace_sha256": "3a46e6c81fd98961b64dee2c2d5cad11c2bf9399c66e45cf7312582924a98fd9",
+      "trace_span_s": 95.10403408296263,
+      "trace_realized_qps": 10.504286275895897
+    },
+    {
+      "id": "wl1-x1",
+      "workload": "wl1",
+      "load_factor": 1,
+      "load_label": "1x",
+      "offered_qps": 23.487637330418057,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x1-seed0.json",
+      "trace_sha256": "b20cb3d72278244fd9e32d973f8a9852f76a7b9bf003b898dfe91aa31a730613",
+      "trace_span_s": 50.00201704148131,
+      "trace_realized_qps": 19.97919402273786
+    },
+    {
+      "id": "wl1-x2",
+      "workload": "wl1",
+      "load_factor": 2,
+      "load_label": "2x",
+      "offered_qps": 46.975274660836114,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x2-seed0.json",
+      "trace_sha256": "2965f3ad4f460de6cde73850bb17ae9aba9ba9ac62597252ddc2648c7d3f6ead",
+      "trace_span_s": 27.451008520740658,
+      "trace_realized_qps": 36.392105566730045
+    },
+    {
+      "id": "wl1-x3",
+      "workload": "wl1",
+      "load_factor": 3,
+      "load_label": "3x",
+      "offered_qps": 70.46291199125417,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x3-seed0.json",
+      "trace_sha256": "252e14a091c407ab23bc6cd55f4d39056c21b86a321117507bf9a0a197ab3fd9",
+      "trace_span_s": 19.93400568049377,
+      "trace_realized_qps": 50.11536647536736
+    },
+    {
+      "id": "wl1-x4",
+      "workload": "wl1",
+      "load_factor": 4,
+      "load_label": "4x",
+      "offered_qps": 93.95054932167223,
+      "requests": 1000,
+      "trace": "workloads/official-traces/wl1-x4-seed0.json",
+      "trace_sha256": "ee55abf31d9f19272838bab894114d405d5a771635cf7ca2a2bfa69e471a7176",
+      "trace_span_s": 16.175504260370328,
+      "trace_realized_qps": 61.76005297389897
+    },
+    {
+      "id": "wl2-x0.25",
+      "workload": "wl2",
+      "load_factor": 0.25,
+      "load_label": "0.25x",
+      "offered_qps": 0.05123040846634878,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x0.25-seed0.json",
+      "trace_sha256": "b55a8e1c3ed88234f11288dd93ccac1512ad2e70f3a4e936e42ff27f2978b75c",
+      "trace_span_s": 1181.0121578320761,
+      "trace_realized_qps": 0.04995714871242587
+    },
+    {
+      "id": "wl2-x0.5",
+      "workload": "wl2",
+      "load_factor": 0.5,
+      "load_label": "0.5x",
+      "offered_qps": 0.10246081693269755,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x0.5-seed0.json",
+      "trace_sha256": "cbb067d53b28a4db00f97929dbbe575e751eae353d9cb3fab1cdb2537a40de08",
+      "trace_span_s": 590.5060789160381,
+      "trace_realized_qps": 0.09991429742485174
+    },
+    {
+      "id": "wl2-x1",
+      "workload": "wl2",
+      "load_factor": 1,
+      "load_label": "1x",
+      "offered_qps": 0.2049216338653951,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x1-seed0.json",
+      "trace_sha256": "2573be897bba59129b45828d4b0f3ad5affe3a3509cb862d24b15b4a516ce8b0",
+      "trace_span_s": 295.25303945801903,
+      "trace_realized_qps": 0.19982859484970347
+    },
+    {
+      "id": "wl2-x2",
+      "workload": "wl2",
+      "load_factor": 2,
+      "load_label": "2x",
+      "offered_qps": 0.4098432677307902,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x2-seed0.json",
+      "trace_sha256": "df71913d86ae95b7315034c95e13be52e3bbcaf1f03304fca21a988c7d23ea58",
+      "trace_span_s": 147.62651972900952,
+      "trace_realized_qps": 0.39965718969940695
+    },
+    {
+      "id": "wl2-x3",
+      "workload": "wl2",
+      "load_factor": 3,
+      "load_label": "3x",
+      "offered_qps": 0.6147649015961854,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x3-seed0.json",
+      "trace_sha256": "ede391bfbca3a4cbe315303642634c04f8f8456ec7bf3c4b744c5b326039442b",
+      "trace_span_s": 98.41767981933958,
+      "trace_realized_qps": 0.5994857845491111
+    },
+    {
+      "id": "wl2-x4",
+      "workload": "wl2",
+      "load_factor": 4,
+      "load_label": "4x",
+      "offered_qps": 0.8196865354615804,
+      "requests": 60,
+      "trace": "workloads/official-traces/wl2-x4-seed0.json",
+      "trace_sha256": "a0aa52ae7e54ab84d70ac982af1b9d1a7500c3a97708016e7a6450b7af53f73a",
+      "trace_span_s": 73.81325986450476,
+      "trace_realized_qps": 0.7993143793988139
+    }
+  ]
+}
