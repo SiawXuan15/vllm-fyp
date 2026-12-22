@@ -33,6 +33,7 @@ FILES = (
     "analysis/analyze_bottlenecks.py",
     "analysis/error_classification.py",
     "analysis/analyze_results.py",
+    "analysis/retrospective_official.py",
     "workloads/request_arrivals.py",
     "workloads/benchmark_pdd.py",
     "workloads/freeze_official_conditions.py",
@@ -958,6 +959,77 @@ def test_posthoc_tamper(h, work, full):
         )
 
 
+def test_retrospective(h, work, full):
+    """The retrospective analysis is read-only and agrees with the report."""
+    script = h.root / "analysis/retrospective_official.py"
+
+    def run(*extra):
+        return subprocess.run(
+            [
+                h.python,
+                "-B",
+                str(script),
+                "--root",
+                str(h.root),
+                "--manifest",
+                str(h.root / "configs/official-conditions.json"),
+                "--campaign-root",
+                str(full),
+                "--expected-commit",
+                h.commit,
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    before = {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()}
+    out = work / "retrospective"
+    r = run("--output-dir", str(out))
+    after = {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()}
+    check("retrospective exits 0", r.returncode == 0, (r.stderr or r.stdout)[-300:])
+    check("retrospective leaves every campaign file unchanged", before == after)
+    if r.returncode:
+        return
+    s = json.loads((out / "retrospective-summary.json").read_text())
+    official = json.loads((work / "full-summary.json").read_text())
+    selected = {x["run_id"]: x["selected"] for x in official["runs"] if x["selected"]}
+    check(
+        "retrospective self-check reports the campaign unchanged",
+        s["checks"]["read_only"]["campaign_unchanged"],
+    )
+
+    def same(run):
+        sel = selected[run["run_id"]]
+        ttft = run["latency_ms"]["ttft"]
+        return (
+            abs(ttft["p99"] - sel["ttft_ms"]["p99"]) < 1e-9
+            and ttft["n"] == sel["ttft_ms"]["n"]
+            and run["timing"]["dispatch_qps"] == sel["dispatch_qps"]
+        )
+
+    check(
+        "retrospective latency and dispatch QPS equal the official report",
+        len(s["runs"]) == len(selected) and all(same(run) for run in s["runs"]),
+    )
+    check(
+        "NIXL counters are reported as present zeros, not missing",
+        all(
+            run["workers"][role]["nixl"]["failed_transfers"]["status"] == "zero"
+            for run in s["runs"]
+            for role in ("prefill", "decode")
+        ),
+    )
+    r2 = run("--output-dir", str(out))
+    r3 = run("--output-dir", str(full / "retrospective"))
+    check(
+        "retrospective refuses an existing or in-campaign output directory",
+        r2.returncode != 0
+        and r3.returncode != 0
+        and not (full / "retrospective").exists(),
+    )
+
+
 def _edit_result(d, key, value):
     data = json.loads((d / "result.json").read_text())
     data["results"][1][key] = value
@@ -992,6 +1064,7 @@ def main():
     test_campaign_isolation(h, work)
     test_failure_classification(h, work)
     test_posthoc_tamper(h, work, full)
+    test_retrospective(h, work, full)
     failed = [name for name, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     for name in failed:

@@ -71,11 +71,17 @@ Covered:
     causal). Neither is reported as a NIXL failure.
     - A valid run with proxy transport errors stays execution-valid and is not
     rerun.
-        - NIXL transfer failures are reported separately, and lease expiry without
+    - NIXL transfer failures are reported separately, and lease expiry without
     proxy errors is reported as unexplained.
-        - Every stub server prints errors on SIGTERM. These count only as
+    - Every stub server prints errors on SIGTERM. These count only as
     `shutdown_log_errors`, never as runtime errors; an injected crash does
     count as a runtime error.
+- **Retrospective analysis** (`analysis/retrospective_official.py`)
+    - It leaves every campaign file byte-identical and reports this itself.
+    - Its per-run latency and dispatch QPS equal the official report.
+    - Present zero-valued NIXL counters are reported as `zero`, not
+    `missing`.
+    - An existing or in-campaign output directory is refused.
 
 Unit tests:
 
@@ -85,6 +91,9 @@ Unit tests:
 .venv/bin/python -m unittest research/prefill_pd/tests/test_research_proxy.py
 # Failure attribution and runtime/shutdown log windows.
 $WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_error_classification.py
+# Retrospective: nvidia-smi -q/topo, NIXL missing vs zero, log windowing,
+# Student-t CIs, missing values kept missing, approximate TTFT breakdown.
+$WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_retrospective_official.py
 ```
 
 `reproduce_keepalive_race.py` demonstrates the race and the fix. It is a

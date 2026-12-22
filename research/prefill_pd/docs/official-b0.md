@@ -467,3 +467,79 @@ of their requests, so no failed request affected the reference QPS. Apart from
 the race, the keep-alive setting only changes how often the proxy opens a
 new localhost connection, which costs well under a millisecond. The reference
 is therefore used unchanged.
+
+## 11. Retrospective validation and final analysis
+
+`analysis/retrospective_official.py` re-validates a finished campaign and
+produces the final B0 tables. It is read-only:
+
+- it uses the same selection as §5 (first execution-valid attempt), by calling
+  `analyze_official.py` internally;
+- it records the SHA-256, size and mtime of every campaign file before and
+  after the analysis, and exits 2 if anything changed;
+- it writes only to a new `--output-dir` outside the campaign root and never
+  overwrites;
+- it starts no server and needs no GPU (`scripts/retrospective-b0-official.pbs`).
+
+What it checks and reports:
+
+| Area | Content |
+| --- | --- |
+| Arrival accuracy | `actual_arrival − expected_arrival` and `request_sent − actual_arrival`: mean, P50, P95, P99, max; late counts (> 10 ms, 100 ms, 1 s); order inversions |
+| Dispatch | trace, dispatch and send QPS; dispatch / trace and dispatch / offered; peak 1 s rates; drain time |
+| Environment | per repetition: commit, vLLM version, package versions and environment hashes, model snapshot (path revision and, with `--inspect-model`, blob links; weights are never read), GPU name, architecture, driver, CUDA, clocks, power limit, prefill–decode GPU link (`nvidia-smi topo -m`), runtime config; per run: engine config hash, KV cache size and attention backend from the worker logs |
+| NIXL metrics | each counter per run and role is `zero`, `nonzero`, `missing`, `missing_before`, `missing_after` or `counter_reset`. NixlConnector registers its counters at 0, so `missing` means not recorded, never zero |
+| Across repetitions | mean, sample SD (n − 1), CV, Student-t 95% CI, min and max of per-run TTFT, TPOT and JCT (mean, P50, P95, P99) and throughput, each with its n; pooled request-level percentiles |
+| Workers | GPU utilization (mean, P50, P95, busy fraction), memory, KV capacity, KV usage, running and waiting requests, samples at the sequence limit, preemptions, queue and prefill times, prefix-cache and cached-token ratios |
+| Variability | CV and relative range per condition and metric (flag > 10%); per-repetition normalized deviation |
+| Bottlenecks | approximate TTFT decomposition (below) and an indicative label with its criteria and evidence |
+| Issues | detected problems and standing design caveats that affect the E1 comparison, by severity |
+
+Scheduler statistics come from worker log lines (every 10 s) inside the
+benchmark window. Lines are matched by timestamp against `started-at.txt`
+and the benchmark's `start_unix`/`end_unix`. They are indicative only.
+
+**Confidence intervals.** Each condition's 95% CI is
+`mean ± t(0.975, n − 1) · SD / √n` over its per-run statistics, using
+Student's t (tabulated for df = 1–30). With n = 3, t = 4.303 and the
+half-width is about 2.48 SD. No interval is computed for n < 2 or beyond the
+table; a normal value is never substituted. The intervals describe
+run-to-run variability across repetitions under the fixed arrival seed 0,
+not uncertainty over arrival patterns.
+
+**Missing data.** A value that could not be measured is `null` in JSON and
+empty in CSV, never 0. Every aggregate reports `n` (available observations)
+and `n_missing`; the table marks reduced n as `(n=k)` and unavailable values
+as `n/a`. Flags such as `client_limited` are `true`, `false` or `null`
+(unknown): a missing input never counts as the absence of a problem.
+
+**TTFT decomposition (approximate).** `measured_ms` holds the client TTFT
+mean (successful requests) and worker histogram means (all requests between
+the metric snapshots). `derived_ms` holds two differences of those means:
+`prefill_other = prefill e2e − queue − compute` and
+`unattributed_residual = client TTFT − prefill e2e − decode TTFT`. The
+residual combines proxy and HTTP time, tokenization and differences in clock
+origin and request population. It is not a measurement of proxy overhead,
+and negative values are kept. Negative residuals, prefill components that
+exceed prefill e2e, residuals above half the client TTFT and differing
+request populations are flagged as inconsistencies.
+
+**Bottleneck labels** are indicative heuristics, not causal findings. They
+combine client limitation, preemptions, overload (throughput / dispatch
+< 0.95 or last-decile / first-decile TTFT > 2) and prefill queueing with the
+largest approximate TTFT component. Only complete decompositions without a
+negative residual, an over-full prefill split or differing request
+populations name a component; the label states `(breakdown from k/n runs)`
+when fewer runs qualify. A criterion that cannot be evaluated makes the label
+"insufficient data", listing what is missing.
+
+**Running on NSCC.** `scripts/retrospective-b0-official.pbs` sets no queue,
+project or resources. Copy them from a CPU-only analysis job that already ran
+successfully on the cluster, and pass them on the `qsub` command line. The
+script refuses to run if PBS assigns it a GPU.
+
+```bash
+$WORKLOAD_PYTHON -B research/prefill_pd/analysis/retrospective_official.py \
+    --campaign-root "$CAMPAIGN_ROOT" --expected-commit "$EXPECTED_COMMIT" \
+    --output-dir NEW_DIR_OUTSIDE_CAMPAIGN [--inspect-model]
+```

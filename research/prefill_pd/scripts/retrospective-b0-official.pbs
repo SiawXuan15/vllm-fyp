@@ -1,0 +1,58 @@
+#!/bin/bash
+#PBS -N b0-retro
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# CPU-only, read-only retrospective analysis of the official B0 campaign
+# (docs/official-b0.md §11). Needs no GPU and starts no server.
+#
+# Queue, project and resources are deliberately not set here. Pass them on the
+# qsub command line, copied from a CPU-only analysis job that has already run
+# successfully on this cluster (docs/official-b0.md §11), for example:
+#
+#   qsub $(grep -E '^#PBS -(q|P|l) ' REFERENCE.pbs | sed 's/^#PBS //') \
+#       -v EXPECTED_COMMIT=<campaign commit>,ANALYSIS_COMMIT=<checked-out commit> \
+#       $HOME/fyp/vllm-fyp/research/prefill_pd/scripts/retrospective-b0-official.pbs
+#
+# EXPECTED_COMMIT is the commit the benchmark ran at; ANALYSIS_COMMIT is the
+# commit that contains this script. Outputs go to a new directory outside the
+# campaign root; an existing OUTPUT_DIR is refused.
+
+set -euo pipefail
+
+# CPU-only: refuse a GPU allocation rather than hold it idle.
+if [[ -n ${CUDA_VISIBLE_DEVICES:-} ]]; then
+    echo "GPUs assigned ($CUDA_VISIBLE_DEVICES); submit with CPU-only resources" >&2
+    exit 1
+fi
+
+: "${EXPECTED_COMMIT:?qsub -v EXPECTED_COMMIT=...,ANALYSIS_COMMIT=...}"
+: "${ANALYSIS_COMMIT:?qsub -v EXPECTED_COMMIT=...,ANALYSIS_COMMIT=...}"
+
+REPO_DIR="${REPO_DIR:-$HOME/fyp/vllm-fyp}"
+OFFICIAL_ENV="${OFFICIAL_ENV:-$HOME/fyp/official.env}"
+
+# shellcheck source=/dev/null
+source "$OFFICIAL_ENV"
+: "${CAMPAIGN_ROOT:?Set CAMPAIGN_ROOT in $OFFICIAL_ENV}"
+: "${WORKLOAD_PYTHON:?Set WORKLOAD_PYTHON in $OFFICIAL_ENV}"
+OUTPUT_DIR="${OUTPUT_DIR:-${CAMPAIGN_ROOT}-retrospective/${PBS_JOBID:-local}}"
+
+cd "$REPO_DIR"
+[[ $(git rev-parse HEAD) == "$ANALYSIS_COMMIT" ]] || {
+    echo "HEAD $(git rev-parse HEAD) != ANALYSIS_COMMIT $ANALYSIS_COMMIT" >&2
+    exit 1
+}
+git diff --quiet HEAD -- || { echo 'Tracked files differ from HEAD' >&2; exit 1; }
+
+echo "Job ${PBS_JOBID:-local} on $(hostname)"
+echo "campaign=$CAMPAIGN_ROOT expected_commit=$EXPECTED_COMMIT"
+echo "analysis_commit=$ANALYSIS_COMMIT output=$OUTPUT_DIR"
+
+export PYTHONDONTWRITEBYTECODE=1
+exec "$WORKLOAD_PYTHON" -B research/prefill_pd/analysis/retrospective_official.py \
+    --campaign-root "$CAMPAIGN_ROOT" \
+    --expected-commit "$EXPECTED_COMMIT" \
+    --output-dir "$OUTPUT_DIR" \
+    --inspect-model
