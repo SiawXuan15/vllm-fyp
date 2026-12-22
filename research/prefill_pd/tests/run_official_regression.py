@@ -12,6 +12,7 @@ Usage: run_official_regression.py --workdir NEW_DIR [--quick]
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -1019,6 +1020,45 @@ def test_retrospective(h, work, full):
             for run in s["runs"]
             for role in ("prefill", "decode")
         ),
+    )
+    envs = s["environment"]["by_repetition"]
+    check(
+        "an empty git-status.txt is reported as a clean tree",
+        bool(envs) and all(e["git_status_clean"] is True for e in envs.values()),
+        {k: e["git_status_clean"] for k, e in envs.items()},
+    )
+    check(
+        "no largest TTFT component without a usable decomposition",
+        all(
+            run["ttft_breakdown"].get("largest_component") is None
+            or run["ttft_breakdown"]["usable_for_attribution"]
+            for run in s["runs"]
+        ),
+    )
+    latency = [
+        f"{m}_{stat}_ms"
+        for m in ("ttft", "tpot", "jct")
+        for stat in ("mean", "p50", "p95", "p99")
+    ]
+    with open(out / "conditions.csv") as f:
+        cond_cols = set(next(csv.reader(f)))
+    with open(out / "table_main.csv") as f:
+        main_cols = set(next(csv.reader(f)))
+    titles = [
+        f"{m} {stat}"
+        for m in ("TTFT", "TPOT", "JCT")
+        for stat in ("mean", "P50", "P95", "P99")
+    ]
+    check(
+        "every latency mean, P50, P95 and P99 is exported with SD, n and CI",
+        all(
+            f"{name}_{stat}" in cond_cols
+            for name in latency
+            for stat in ("n", "mean", "sd", "t_crit", "ci95_low", "ci95_high")
+        )
+        and all(f"{t} (ms)" in main_cols and f"{t} 95% CI" in main_cols for t in titles)
+        and all(name in s["conditions"][0] for name in latency),
+        sorted(n for n in latency if f"{n}_ci95_low" not in cond_cols),
     )
     r2 = run("--output-dir", str(out))
     r3 = run("--output-dir", str(full / "retrospective"))

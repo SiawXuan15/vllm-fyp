@@ -510,8 +510,9 @@ not uncertainty over arrival patterns.
 **Missing data.** A value that could not be measured is `null` in JSON and
 empty in CSV, never 0. Every aggregate reports `n` (available observations)
 and `n_missing`; the table marks reduced n as `(n=k)` and unavailable values
-as `n/a`. Flags such as `client_limited` are `true`, `false` or `null`
-(unknown): a missing input never counts as the absence of a problem.
+as `n/a`. Flags such as `client_limited`, `git_status_clean` and
+`datasets_ok` are `true`, `false` or `null` (unknown): a missing input never
+counts as the absence of a problem.
 
 **TTFT decomposition (approximate).** `measured_ms` holds the client TTFT
 mean (successful requests) and worker histogram means (all requests between
@@ -522,7 +523,9 @@ residual combines proxy and HTTP time, tokenization and differences in clock
 origin and request population. It is not a measurement of proxy overhead,
 and negative values are kept. Negative residuals, prefill components that
 exceed prefill e2e, residuals above half the client TTFT and differing
-request populations are flagged as inconsistencies.
+request populations are flagged as inconsistencies. The first three block
+attribution: such a run has `usable_for_attribution: false` and no
+`largest_component`, in the per-run JSON and in `runs.csv`.
 
 **Bottleneck labels** are indicative heuristics, not causal findings. They
 combine client limitation, preemptions, overload (throughput / dispatch

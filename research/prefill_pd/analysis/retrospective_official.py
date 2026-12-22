@@ -553,6 +553,18 @@ def model_snapshot(model_path, inspect_local):
     return info
 
 
+def git_clean(text):
+    """`git status --porcelain` output: True if empty, False if it lists
+    changes, None if the file was not recorded."""
+    return None if text is None else not text.strip()
+
+
+def checksums_ok(text):
+    """True if every recorded checksum passed, None if none were recorded."""
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return all(line.endswith(": OK") for line in lines) if lines else None
+
+
 def job_environment(job_dir, inspect_model):
     cfg = config(job_dir / "config.env") if (job_dir / "config.env").exists() else {}
     host = {}
@@ -564,7 +576,7 @@ def job_environment(job_dir, inspect_model):
         "job_id": job_dir.name,
         "hostname": host.get("hostname"),
         "git_commit": (read(job_dir / "git-commit.txt") or "").strip() or None,
-        "git_status_clean": not (read(job_dir / "git-status.txt") or "x").strip(),
+        "git_status_clean": git_clean(read(job_dir / "git-status.txt")),
         "vllm_version": (read(job_dir / "vllm-version.txt") or "").strip() or None,
         "vllm_environment_sha256": sha256_file(job_dir / "vllm-environment.txt")
         if (job_dir / "vllm-environment.txt").exists()
@@ -578,11 +590,7 @@ def job_environment(job_dir, inspect_model):
         "code_sha256": sha256_file(job_dir / "code-sha256.json")
         if (job_dir / "code-sha256.json").exists()
         else None,
-        "datasets_ok": all(
-            line.endswith(": OK")
-            for line in (read(job_dir / "dataset-checksums.txt") or "x").splitlines()
-            if line
-        ),
+        "datasets_ok": checksums_ok(read(job_dir / "dataset-checksums.txt")),
         "nofile_soft_effective": host.get("nofile_soft_effective"),
         "prefill_decode_link": gpu_link(
             job_dir, cfg.get("PREFILL_GPU"), cfg.get("DECODE_GPU")
@@ -908,6 +916,14 @@ def to_ms(seconds):
     return seconds * 1000 if seconds is not None else None
 
 
+# Inconsistencies that make a run's decomposition unusable for labels.
+BLOCKING = {
+    "negative_residual",
+    "prefill_queue_plus_compute_exceeds_e2e",
+    "request_populations_differ",
+}
+
+
 def ttft_breakdown(run):
     """Approximate decomposition of mean client TTFT (a derived estimate).
 
@@ -920,7 +936,9 @@ def ttft_breakdown(run):
 
     The residual mixes proxy and HTTP time, tokenization, differences in
     clock origin and in request populations. It is not a measurement of proxy
-    overhead, may be negative, and is kept as computed.
+    overhead, may be negative, and is kept as computed. A largest component
+    is named only when the decomposition is complete and free of BLOCKING
+    inconsistencies.
     """
     p, d = run["workers"]["prefill"], run["workers"]["decode"]
     measured = {
@@ -977,16 +995,18 @@ def ttft_breakdown(run):
         issues.append("request_populations_unverified")
     elif len(set(counts.values())) > 1:
         issues.append("request_populations_differ")
+    usable = complete and not set(issues) & BLOCKING
     return out | {
         "available": True,
         "complete": complete,
+        "usable_for_attribution": usable,
         "derived_ms": derived,
         "populations": counts,
         # Shares sum to 1 by construction when complete.
         "share": {k: v / client for k, v in components.items() if v is not None}
         if client
         else {},
-        "largest_component": max(components, key=components.get) if complete else None,
+        "largest_component": max(components, key=components.get) if usable else None,
         "inconsistencies": issues,
     }
 
@@ -995,17 +1015,19 @@ def ttft_breakdown(run):
 # 5, 7, 8. Across repetitions
 # --------------------------------------------------------------------------
 
+LATENCY_STATS = ("mean", "p50", "p95", "p99")
+
+
+def latency_metric(metric, stat):
+    return lambda r: r["latency_ms"][metric][stat]
+
+
 SUMMARY_METRICS = {
-    "ttft_mean_ms": lambda r: r["latency_ms"]["ttft"]["mean"],
-    "ttft_p50_ms": lambda r: r["latency_ms"]["ttft"]["p50"],
-    "ttft_p95_ms": lambda r: r["latency_ms"]["ttft"]["p95"],
-    "ttft_p99_ms": lambda r: r["latency_ms"]["ttft"]["p99"],
-    "tpot_mean_ms": lambda r: r["latency_ms"]["tpot"]["mean"],
-    "tpot_p50_ms": lambda r: r["latency_ms"]["tpot"]["p50"],
-    "tpot_p99_ms": lambda r: r["latency_ms"]["tpot"]["p99"],
-    "jct_mean_ms": lambda r: r["latency_ms"]["jct"]["mean"],
-    "jct_p50_ms": lambda r: r["latency_ms"]["jct"]["p50"],
-    "jct_p99_ms": lambda r: r["latency_ms"]["jct"]["p99"],
+    **{
+        f"{m}_{stat}_ms": latency_metric(m, stat)
+        for m in ("ttft", "tpot", "jct")
+        for stat in LATENCY_STATS
+    },
     "throughput_req_s": lambda r: r["achieved_throughput_req_s"],
     "input_tok_s": lambda r: r["input_token_throughput"],
     "output_tok_s": lambda r: r["output_token_throughput"],
@@ -1083,14 +1105,6 @@ def condition_tables(runs, pooled, manifest, cv_limit):
     return conditions, variability
 
 
-# Inconsistencies that make a run's decomposition unusable for labels.
-BLOCKING = {
-    "negative_residual",
-    "prefill_queue_plus_compute_exceeds_e2e",
-    "request_populations_differ",
-}
-
-
 def tri(values):
     """Combine per-run booleans: True if any is True, False only if all are
     known and False, otherwise None (unknown)."""
@@ -1114,12 +1128,7 @@ def bottleneck(reps, entry):
         return {"mean": a["mean"], "n": a["n"], "of": len(reps)}
 
     # Only complete, internally consistent decompositions name a component.
-    usable = [
-        r
-        for r in reps
-        if r["ttft_breakdown"].get("complete")
-        and not set(r["ttft_breakdown"].get("inconsistencies", [])) & BLOCKING
-    ]
+    usable = [r for r in reps if r["ttft_breakdown"].get("usable_for_attribution")]
     keys = {k for r in usable for k in r["ttft_breakdown"]["share"]}
     share = {
         k: statistics.mean(r["ttft_breakdown"]["share"][k] for r in usable)
@@ -1570,6 +1579,16 @@ def collect_issues(ctx):
 # --------------------------------------------------------------------------
 
 
+def latency_columns(f, c):
+    cols = {}
+    for m in ("ttft", "tpot", "jct"):
+        for stat in LATENCY_STATS:
+            name = f"{m.upper()} {'mean' if stat == 'mean' else stat.upper()}"
+            cols[f"{name} (ms)"] = f(f"{m}_{stat}_ms")
+            cols[f"{name} 95% CI"] = ci_text(c[f"{m}_{stat}_ms"])
+    return cols
+
+
 def main_table(conditions):
     """Publication table: mean ± sample SD, Student-t 95% CI and n."""
     rows = []
@@ -1591,16 +1610,7 @@ def main_table(conditions):
                 "Completion": f"{c['completion_rate']:.4f}"
                 if c["completion_rate"] is not None
                 else "n/a",
-                "TTFT mean (ms)": f("ttft_mean_ms"),
-                "TTFT mean 95% CI": ci_text(c["ttft_mean_ms"]),
-                "TTFT P50 (ms)": f("ttft_p50_ms"),
-                "TTFT P99 (ms)": f("ttft_p99_ms"),
-                "TTFT P99 95% CI": ci_text(c["ttft_p99_ms"]),
-                "TPOT mean (ms)": f("tpot_mean_ms"),
-                "TPOT P99 (ms)": f("tpot_p99_ms"),
-                "JCT mean (ms)": f("jct_mean_ms"),
-                "JCT mean 95% CI": ci_text(c["jct_mean_ms"]),
-                "JCT P99 (ms)": f("jct_p99_ms"),
+                **latency_columns(f, c),
                 "n (runs)": n,
             }
         )

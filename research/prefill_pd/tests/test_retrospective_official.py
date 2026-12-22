@@ -100,6 +100,30 @@ class EnvironmentParsing(unittest.TestCase):
         self.assertFalse(by["vllm_version"]["consistent"])
         self.assertTrue(by["d.x"]["consistent"])
 
+    def test_git_status_distinguishes_clean_dirty_and_missing(self):
+        # An empty `git status --porcelain` file is a clean tree.
+        self.assertIs(ro.git_clean(""), True)
+        self.assertIs(ro.git_clean("\n"), True)
+        self.assertIs(ro.git_clean(" M vllm/x.py\n"), False)
+        self.assertIsNone(ro.git_clean(None))
+
+    def test_job_environment_reads_git_status_and_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            env = ro.job_environment(job, False)
+            self.assertIsNone(env["git_status_clean"])
+            self.assertIsNone(env["datasets_ok"])
+            (job / "git-status.txt").write_text("")
+            (job / "dataset-checksums.txt").write_text("a.jsonl: OK\n")
+            env = ro.job_environment(job, False)
+            self.assertIs(env["git_status_clean"], True)
+            self.assertIs(env["datasets_ok"], True)
+            (job / "git-status.txt").write_text(" M x\n")
+            (job / "dataset-checksums.txt").write_text("a.jsonl: FAILED\n")
+            env = ro.job_environment(job, False)
+            self.assertIs(env["git_status_clean"], False)
+            self.assertIs(env["datasets_ok"], False)
+
 
 class NixlStatus(unittest.TestCase):
     """Missing metrics must never be reported as zero."""
@@ -271,6 +295,39 @@ class Breakdown(unittest.TestCase):
         self.assertIn("prefill_queue_plus_compute_exceeds_e2e", b["inconsistencies"])
         self.assertIn("request_populations_differ", b["inconsistencies"])
 
+    def test_blocking_inconsistency_suppresses_largest_component(self):
+        # Complete, but the request populations differ: no attribution.
+        run = breakdown_run(
+            400.0,
+            worker(
+                e2e_request_latency_seconds_mean_s=0.30,
+                request_queue_time_seconds_mean_s=0.10,
+                request_prefill_time_seconds_mean_s=0.19,
+            ),
+            worker(time_to_first_token_seconds_mean_s=0.05),
+            counts=(12, 10),
+        )
+        b = ro.ttft_breakdown(run)
+        self.assertTrue(b["complete"])
+        self.assertEqual(b["inconsistencies"], ["request_populations_differ"])
+        self.assertFalse(b["usable_for_attribution"])
+        self.assertIsNone(b["largest_component"])
+
+    def test_non_blocking_inconsistency_keeps_largest_component(self):
+        run = breakdown_run(
+            400.0,
+            worker(
+                e2e_request_latency_seconds_mean_s=0.10,
+                request_queue_time_seconds_mean_s=0.02,
+                request_prefill_time_seconds_mean_s=0.07,
+            ),
+            worker(time_to_first_token_seconds_mean_s=0.05),
+        )
+        b = ro.ttft_breakdown(run)
+        self.assertEqual(b["inconsistencies"], ["residual_exceeds_half_of_client_ttft"])
+        self.assertTrue(b["usable_for_attribution"])
+        self.assertEqual(b["largest_component"], "unattributed_residual")
+
     def test_missing_measurements_make_it_incomplete(self):
         run = breakdown_run(
             400.0,
@@ -303,6 +360,7 @@ def bottleneck_run(**over):
         "workers": {"prefill": dict(w), "decode": dict(w)},
         "ttft_breakdown": {
             "complete": True,
+            "usable_for_attribution": True,
             "share": {
                 "prefill_queue": 0.1,
                 "prefill_compute": 0.7,
@@ -320,6 +378,38 @@ def bottleneck_run(**over):
         else:
             run[key] = value
     return run
+
+
+class SummaryMetrics(unittest.TestCase):
+    def test_every_latency_has_mean_and_percentiles(self):
+        for m in ("ttft", "tpot", "jct"):
+            for stat in ("mean", "p50", "p95", "p99"):
+                self.assertIn(f"{m}_{stat}_ms", ro.SUMMARY_METRICS)
+        run = {
+            "latency_ms": {
+                m: {"mean": 1.0, "p50": 2.0, "p95": 3.0, "p99": 4.0}
+                for m in ("ttft", "tpot", "jct")
+            }
+        }
+        self.assertEqual(ro.SUMMARY_METRICS["tpot_p95_ms"](run), 3.0)
+        self.assertEqual(ro.SUMMARY_METRICS["jct_p95_ms"](run), 3.0)
+
+    def test_main_table_has_value_and_ci_for_every_latency_statistic(self):
+        stat = ro.across([10.0, 11.0, 12.0])
+        cond = {
+            "workload": "wl1",
+            "load_label": "x1",
+            "offered_qps": 1.0,
+            "trace_realized_qps": 1.0,
+            "repetitions": ["rep1", "rep2", "rep3"],
+            "completion_rate": 1.0,
+        } | {name: stat for name in ro.SUMMARY_METRICS}
+        row = ro.main_table([cond])[0]
+        for m in ("TTFT", "TPOT", "JCT"):
+            for s in ("mean", "P50", "P95", "P99"):
+                self.assertIn("±", row[f"{m} {s} (ms)"])
+                self.assertIn("[", row[f"{m} {s} 95% CI"])
+        self.assertEqual(row["n (runs)"], 3)
 
 
 class Bottleneck(unittest.TestCase):
@@ -345,6 +435,7 @@ class Bottleneck(unittest.TestCase):
         bad["ttft_breakdown"] = {
             **bad["ttft_breakdown"],
             "inconsistencies": ["negative_residual"],
+            "usable_for_attribution": False,
         }
         b = ro.bottleneck([bottleneck_run(), bottleneck_run(), bad], {})
         self.assertEqual(b["evidence"]["ttft_breakdown_usable_runs"], 2)
