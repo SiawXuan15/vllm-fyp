@@ -1060,6 +1060,35 @@ def test_retrospective(h, work, full):
         and all(name in s["conditions"][0] for name in latency),
         sorted(n for n in latency if f"{n}_ci95_low" not in cond_cols),
     )
+    empty = [c for c in s["conditions"] if c["runs_valid"] == 0]
+    report = (out / "report.md").read_text()
+    if official["complete"]:
+        check(
+            "complete campaign: every condition is marked complete",
+            all(c["data_status"] == "complete" for c in s["conditions"])
+            and "INCOMPLETE CAMPAIGN" not in report,
+        )
+    else:
+        check(
+            "incomplete campaign: report and issues mark it incomplete",
+            "INCOMPLETE CAMPAIGN" in report
+            and any(
+                i["area"] == "completeness" and i["severity"] == "critical"
+                for i in s["issues"]
+            ),
+        )
+        check(
+            "conditions without valid runs are unavailable, not zero",
+            bool(empty)
+            and all(
+                c["data_status"] == "no valid runs"
+                and c["ttft_mean_ms"]["n"] == 0
+                and c["ttft_mean_ms"]["mean"] is None
+                and c["bottleneck"]["missing_evidence"][0] == "runs"
+                for c in empty
+            ),
+            [c["condition"] for c in empty],
+        )
     r2 = run("--output-dir", str(out))
     r3 = run("--output-dir", str(full / "retrospective"))
     check(

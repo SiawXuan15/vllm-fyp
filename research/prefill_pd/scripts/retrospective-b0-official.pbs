@@ -32,12 +32,55 @@ fi
 
 REPO_DIR="${REPO_DIR:-$HOME/fyp/vllm-fyp}"
 OFFICIAL_ENV="${OFFICIAL_ENV:-$HOME/fyp/official.env}"
+# Only what this job needs: the Python the workload venv was built on, and
+# git. No CUDA and no build environment.
+RETRO_MODULES="${RETRO_MODULES:-python/3.12.1-gcc11 git/2.39.2}"
+
+# Module scripts are not written for nounset.
+set +u
+if ! type module >/dev/null 2>&1; then
+    for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh \
+        "${MODULESHOME:-/nonexistent}/init/bash"; do
+        if [[ -f $init ]]; then
+            # shellcheck source=/dev/null
+            source "$init"
+            break
+        fi
+    done
+fi
+if ! type module >/dev/null 2>&1; then
+    set -u
+    echo "Environment modules are not available in this job" >&2
+    exit 1
+fi
+for mod in $RETRO_MODULES; do
+    if ! module load "$mod"; then
+        set -u
+        echo "module load $mod failed" >&2
+        exit 1
+    fi
+done
+set -u
+
+command -v git >/dev/null || {
+    echo "git not found after loading modules: $RETRO_MODULES" >&2
+    exit 1
+}
 
 # shellcheck source=/dev/null
 source "$OFFICIAL_ENV"
 : "${CAMPAIGN_ROOT:?Set CAMPAIGN_ROOT in $OFFICIAL_ENV}"
 : "${WORKLOAD_PYTHON:?Set WORKLOAD_PYTHON in $OFFICIAL_ENV}"
 OUTPUT_DIR="${OUTPUT_DIR:-${CAMPAIGN_ROOT}-retrospective/${PBS_JOBID:-local}}"
+
+[[ -x $WORKLOAD_PYTHON ]] || {
+    echo "WORKLOAD_PYTHON is not an executable file: $WORKLOAD_PYTHON" >&2
+    exit 1
+}
+"$WORKLOAD_PYTHON" -I -B -c 'import numpy, regex' || {
+    echo "WORKLOAD_PYTHON cannot run or lacks numpy/regex: $WORKLOAD_PYTHON" >&2
+    exit 1
+}
 
 cd "$REPO_DIR"
 [[ $(git rev-parse HEAD) == "$ANALYSIS_COMMIT" ]] || {
@@ -49,6 +92,7 @@ git diff --quiet HEAD -- || { echo 'Tracked files differ from HEAD' >&2; exit 1;
 echo "Job ${PBS_JOBID:-local} on $(hostname)"
 echo "campaign=$CAMPAIGN_ROOT expected_commit=$EXPECTED_COMMIT"
 echo "analysis_commit=$ANALYSIS_COMMIT output=$OUTPUT_DIR"
+echo "git=$(command -v git) python=$WORKLOAD_PYTHON modules=$RETRO_MODULES"
 
 export PYTHONDONTWRITEBYTECODE=1
 exec "$WORKLOAD_PYTHON" -B research/prefill_pd/analysis/retrospective_official.py \

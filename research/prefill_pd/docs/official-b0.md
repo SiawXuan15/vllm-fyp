@@ -512,7 +512,11 @@ empty in CSV, never 0. Every aggregate reports `n` (available observations)
 and `n_missing`; the table marks reduced n as `(n=k)` and unavailable values
 as `n/a`. Flags such as `client_limited`, `git_status_clean` and
 `datasets_ok` are `true`, `false` or `null` (unknown): a missing input never
-counts as the absence of a problem.
+counts as the absence of a problem. Each condition records `runs_valid`,
+`runs_expected` and a `data_status` (`complete`, `incomplete (k/N runs)` or
+`no valid runs`); a condition without valid runs keeps every statistic
+unavailable, and an incomplete campaign is flagged at the top of `report.md`
+and as a critical issue.
 
 **TTFT decomposition (approximate).** `measured_ms` holds the client TTFT
 mean (successful requests) and worker histogram means (all requests between

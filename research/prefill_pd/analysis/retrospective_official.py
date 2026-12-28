@@ -1051,6 +1051,14 @@ WORKER_METRICS = (
 )
 
 
+def data_status(valid, expected):
+    if valid == 0:
+        return "no valid runs"
+    if valid < expected:
+        return f"incomplete ({valid}/{expected} runs)"
+    return "complete"
+
+
 def condition_tables(runs, pooled, manifest, cv_limit):
     conditions, variability = [], []
     for cond in manifest["conditions"]:
@@ -1065,6 +1073,9 @@ def condition_tables(runs, pooled, manifest, cv_limit):
             "offered_qps": cond["offered_qps"],
             "trace_realized_qps": cond["trace_realized_qps"],
             "repetitions": [r["repetition"] for r in reps],
+            "runs_valid": len(reps),
+            "runs_expected": len(manifest["repetitions"]),
+            "data_status": data_status(len(reps), len(manifest["repetitions"])),
             "requests_per_run": cond["requests"],
             "completion_rate": ratio(
                 sum(r["successful"] for r in reps), sum(r["requests"] for r in reps)
@@ -1120,8 +1131,6 @@ def bottleneck(reps, entry):
     that cannot be evaluated is reported as missing and the label says so.
     """
     note = "indicative heuristic; not a causal finding"
-    if not reps:
-        return {"label": "no data", "status": note, "missing_evidence": ["runs"]}
 
     def stat(fn):
         a = across([fn(r) for r in reps])
@@ -1195,7 +1204,10 @@ def bottleneck(reps, entry):
     if largest is None:
         missing.append("ttft_breakdown")
 
-    if client_limited:
+    if not reps:
+        missing.insert(0, "runs")
+        label = "no valid runs; nothing can be evaluated"
+    elif client_limited:
         label = "benchmark client dispatch limited"
     elif preemptions:
         label = "KV cache pressure indicated (preemptions observed)"
@@ -1398,6 +1410,22 @@ def collect_issues(ctx):
                 "Delivery of the offered load cannot be confirmed for these runs.",
             )
         )
+    short = [
+        (c["condition"], c["data_status"])
+        for c in ctx["conditions"]
+        if c["data_status"] != "complete"
+    ]
+    if short:
+        out.append(
+            issue(
+                "critical",
+                "completeness",
+                "Conditions without the expected number of valid runs",
+                short,
+                "Their statistics are unavailable or rest on fewer repetitions; "
+                "they are not comparable with E1 until the runs are complete.",
+            )
+        )
     reduced = [
         (c["condition"], name, c[name]["n"], len(c["repetitions"]))
         for c in ctx["conditions"]
@@ -1593,7 +1621,7 @@ def main_table(conditions):
     """Publication table: mean ± sample SD, Student-t 95% CI and n."""
     rows = []
     for c in conditions:
-        n = len(c["repetitions"])
+        n = c["runs_expected"]
 
         def f(name, n=n, c=c):
             return pm(c[name], n)
@@ -1611,7 +1639,9 @@ def main_table(conditions):
                 if c["completion_rate"] is not None
                 else "n/a",
                 **latency_columns(f, c),
-                "n (runs)": n,
+                "n (runs)": c["runs_valid"],
+                "Runs expected": n,
+                "Data status": c["data_status"],
             }
         )
     return rows
@@ -1630,6 +1660,9 @@ def condition_rows(conditions):
                 "trace_realized_qps",
                 "requests_per_run",
                 "completion_rate",
+                "runs_valid",
+                "runs_expected",
+                "data_status",
             )
         }
         row["repetitions"] = ";".join(c["repetitions"])
@@ -1786,9 +1819,15 @@ def breakdown_rows(conditions, runs):
 
 def report_md(ctx, table, issues):
     s = ctx["official"]
-    lines = [
-        f"# Retrospective analysis: {s['campaign']}",
-        "",
+    lines = [f"# Retrospective analysis: {s['campaign']}", ""]
+    if not s["complete"]:
+        lines += [
+            f"> **INCOMPLETE CAMPAIGN: {s['runs_selected']}/{s['runs_expected']} "
+            "runs have a valid attempt.** Missing runs are unavailable, not "
+            "zero; affected conditions are listed under Issues.",
+            "",
+        ]
+    lines += [
         f"- Expected commit: `{s['expected_commit']}`",
         f"- Runs selected: {s['runs_selected']}/{s['runs_expected']}; "
         f"complete={s['complete']}; all requests succeeded="

@@ -402,6 +402,9 @@ class SummaryMetrics(unittest.TestCase):
             "offered_qps": 1.0,
             "trace_realized_qps": 1.0,
             "repetitions": ["rep1", "rep2", "rep3"],
+            "runs_valid": 3,
+            "runs_expected": 3,
+            "data_status": "complete",
             "completion_rate": 1.0,
         } | {name: stat for name in ro.SUMMARY_METRICS}
         row = ro.main_table([cond])[0]
@@ -410,6 +413,53 @@ class SummaryMetrics(unittest.TestCase):
                 self.assertIn("±", row[f"{m} {s} (ms)"])
                 self.assertIn("[", row[f"{m} {s} 95% CI"])
         self.assertEqual(row["n (runs)"], 3)
+
+
+class NoValidRuns(unittest.TestCase):
+    """A condition without any valid run (incomplete campaign)."""
+
+    def setUp(self):
+        manifest = {
+            "repetitions": ["rep1", "rep2", "rep3"],
+            "conditions": [
+                {
+                    "id": "wl1-x1-seed0",
+                    "workload": "wl1",
+                    "load_label": "x1",
+                    "offered_qps": 1.0,
+                    "trace_realized_qps": 1.0,
+                    "requests": 10,
+                }
+            ],
+        }
+        self.conditions, _ = ro.condition_tables([], {}, manifest, 0.10)
+        self.c = self.conditions[0]
+
+    def test_statistics_are_unavailable_not_zero(self):
+        self.assertEqual(self.c["runs_valid"], 0)
+        self.assertEqual(self.c["data_status"], "no valid runs")
+        self.assertIsNone(self.c["completion_rate"])
+        for name in ro.SUMMARY_METRICS:
+            self.assertEqual(self.c[name]["n"], 0)
+            self.assertIsNone(self.c[name]["mean"])
+        b = self.c["bottleneck"]
+        self.assertIn("no valid runs", b["label"])
+        self.assertEqual(b["missing_evidence"][0], "runs")
+        self.assertTrue(all(v is None for v in b["criteria"].values()))
+        self.assertIsNone(b["evidence"]["throughput_over_dispatch"]["mean"])
+
+    def test_tables_export_without_error(self):
+        row = ro.breakdown_rows(self.conditions, [])[0]
+        self.assertEqual(row["runs"], 0)
+        self.assertIn("no valid runs", row["bottleneck_indication"])
+        table = ro.main_table(self.conditions)[0]
+        self.assertEqual(table["TTFT P95 (ms)"], "n/a (n=0)")
+        self.assertEqual(table["Data status"], "no valid runs")
+        self.assertEqual(ro.condition_rows(self.conditions)[0]["runs_valid"], 0)
+
+    def test_partial_condition_is_marked_incomplete(self):
+        self.assertEqual(ro.data_status(2, 3), "incomplete (2/3 runs)")
+        self.assertEqual(ro.data_status(3, 3), "complete")
 
 
 class Bottleneck(unittest.TestCase):
