@@ -426,6 +426,7 @@ class NoValidRuns(unittest.TestCase):
                     "id": "wl1-x1-seed0",
                     "workload": "wl1",
                     "load_label": "x1",
+                    "load_factor": 1,
                     "offered_qps": 1.0,
                     "trace_realized_qps": 1.0,
                     "requests": 10,

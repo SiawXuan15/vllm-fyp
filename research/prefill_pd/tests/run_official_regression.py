@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +37,7 @@ FILES = (
     "analysis/analyze_results.py",
     "analysis/retrospective_official.py",
     "analysis/tpot_investigation.py",
+    "analysis/b0_figures.py",
     "workloads/request_arrivals.py",
     "workloads/benchmark_pdd.py",
     "workloads/freeze_official_conditions.py",
@@ -1181,6 +1183,63 @@ def test_tpot_investigation(h, work, full):
     )
 
 
+def test_b0_figures(h, work, full):
+    """Publication tables and figures come from the retrospective alone."""
+    retro = work / "retrospective"
+    out = work / "b0-figures"
+    inputs = {str(p): sha(p) for p in sorted(retro.rglob("*")) if p.is_file()}
+    campaign = {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()}
+    r = subprocess.run(
+        [
+            h.python,
+            "-B",
+            str(h.root / "analysis/b0_figures.py"),
+            "--retrospective-dir",
+            str(retro),
+            "--tpot-dir",
+            str(work / "tpot-investigation"),
+            "--output-dir",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    check("B0 figures exit 0", r.returncode == 0, (r.stderr or r.stdout)[-300:])
+    check(
+        "B0 figures leave the retrospective and campaign unchanged",
+        inputs == {str(p): sha(p) for p in sorted(retro.rglob("*")) if p.is_file()}
+        and campaign
+        == {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()},
+    )
+    if r.returncode:
+        return
+    svgs = sorted(out.glob("fig_*.svg"))
+    names = {p.name for p in svgs}
+    expected = {
+        f"fig_{wl}_{cls}.svg"
+        for wl in ("wl1", "wl2")
+        for cls in ("primary", "secondary", "diagnostic")
+    }
+    parsed = all(ET.parse(p).getroot().tag.endswith("svg") for p in svgs)
+    check("B0 figures: six valid SVG figures", names == expected and parsed)
+    rows_ok = True
+    for wl in ("wl1", "wl2"):
+        for cls in ("primary", "secondary", "diagnostic"):
+            with open(out / f"table_{wl}_{cls}.csv") as f:
+                rows = list(csv.DictReader(f))
+            rows_ok &= len(rows) == 6 and all(
+                "±" in v or v == "n/a" for v in list(rows[0].values())[3:]
+            )
+    check("B0 figures: one six-load table per workload and class", rows_ok)
+    notes = (out / "notes.md").read_text()
+    check(
+        "B0 notes document WL1 2x TPOT variability as unconfirmed",
+        "WL1 at 2x load: TPOT variability (cause unconfirmed)" in notes
+        and "has not been confirmed" in notes
+        and "tpot_p95_ms" in notes,
+    )
+
+
 def _edit_result(d, key, value):
     data = json.loads((d / "result.json").read_text())
     data["results"][1][key] = value
@@ -1217,6 +1276,7 @@ def main():
     test_posthoc_tamper(h, work, full)
     test_retrospective(h, work, full)
     test_tpot_investigation(h, work, full)
+    test_b0_figures(h, work, full)
     failed = [name for name, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     for name in failed:

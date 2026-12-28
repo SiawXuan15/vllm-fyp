@@ -87,6 +87,10 @@ Covered:
     - It leaves every campaign file unchanged; its per-run TPOT P95 equals
     the retrospective's; every condition has an SD and a request-level
     bootstrap SE.
+- **B0 figures** (`analysis/b0_figures.py`)
+    - It leaves the retrospective and the campaign unchanged; six valid SVG
+    figures and one six-load table per workload and class; `notes.md`
+    documents the WL1 2× TPOT variability as unconfirmed.
 
 Unit tests:
 
@@ -102,6 +106,9 @@ $WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_retrospective_offici
 # TPOT investigation: histogram deltas and quantiles, decode concurrency,
 # request, user-cluster and time-block bootstrap SE, rank correlation.
 $WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_tpot_investigation.py
+# B0 figures: mean ± SD formatting, missing values, log scale, broken lines
+# at gaps, hollow markers for reduced n, LaTeX escaping.
+$WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_b0_figures.py
 ```
 
 `reproduce_keepalive_race.py` demonstrates the race and the fix. It is a

@@ -606,3 +606,41 @@ $WORKLOAD_PYTHON -B research/prefill_pd/analysis/retrospective_official.py \
     --campaign-root "$CAMPAIGN_ROOT" --expected-commit "$EXPECTED_COMMIT" \
     --output-dir NEW_DIR_OUTSIDE_CAMPAIGN [--inspect-model]
 ```
+
+## 12. Final B0 results presentation
+
+All 36 runs of `b0-official-seed0-v2` (19,080/19,080 successful requests) are
+the final B0 baseline. No additional GPU runs are planned for B0; the raw
+results, frozen QPS grid and benchmark settings are unchanged.
+
+`scripts/b0-final-analysis.pbs` (CPU-only: 1 CPU, 4 GB, queue `normal`,
+project `personal-siaw0013`, 30 min) regenerates the retrospective with the
+corrected analysis (§11) and then runs `analysis/b0_figures.py`, which reads
+only the retrospective output (and, optionally, a TPOT investigation's
+`tpot_uncertainty.csv`) and never opens the campaign. It writes, for WL1 and
+WL2 separately across the six load levels:
+
+| Class | Tables (`table_<wl>_<class>`, CSV/Markdown/LaTeX) | Figures (`fig_<wl>_<class>.svg`) |
+| --- | --- | --- |
+| Primary | TTFT and TPOT: mean, P95, P99 | the same, one panel per metric |
+| Secondary | JCT mean and P99; achieved throughput | JCT; throughput against the offered-QPS line |
+| Diagnostic | prefill and decode GPU utilization, KV usage (mean, max), waiting requests (max), queue time (mean) | the same, without KV max |
+
+Every value is the mean ± sample SD of per-run statistics across the three
+repetitions; `(n=k)` and hollow markers mark fewer available runs, `n/a` an
+unavailable value, and missing points break the line. Error bars are ±1 SD,
+not confidence intervals (Student-t intervals stay in the retrospective's
+`conditions.csv`). The x-axis is offered QPS on a log scale, labelled with the
+load factor; a y-axis switches to log scale when values span more than 30×,
+and says so. Figures are dependency-free SVG; convert them with any SVG tool
+(for example `rsvg-convert -f pdf`) for LaTeX.
+
+**WL1 at 2× load: TPOT variability.** The retrospective of job
+`26607602.pbs101` reported CV 15.20% for TPOT P95 and 11.04% for TPOT P99
+across the three repetitions. The cause has not been confirmed. Sampling noise
+of tail percentiles over few requests, decode batch composition, transient
+stalls, client or proxy streaming effects, and hardware state or run order
+remain hypotheses (§11, TPOT investigation). `notes.md` restates the
+per-repetition values and, when given the TPOT investigation output, its
+exploratory SD/SE table. The B0–E1 comparison at this condition should state
+this uncertainty; it is not a reason to rerun B0.

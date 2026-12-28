@@ -1064,7 +1064,10 @@ def metric_class(name):
 WORKER_METRICS = (
     "gpu_util_mean_pct",
     "gpu_busy_fraction",
+    "kv_usage_mean_pct",
     "kv_usage_max_pct",
+    "running_mean",
+    "waiting_mean",
     "waiting_max",
     "samples_at_seq_limit",
     "preemptions",
@@ -1095,6 +1098,7 @@ def condition_tables(runs, pooled, manifest, cv_limit):
             "condition": cond["id"],
             "workload": cond["workload"],
             "load_label": cond["load_label"],
+            "load_factor": cond["load_factor"],
             "offered_qps": cond["offered_qps"],
             "trace_realized_qps": cond["trace_realized_qps"],
             "repetitions": [r["repetition"] for r in reps],
