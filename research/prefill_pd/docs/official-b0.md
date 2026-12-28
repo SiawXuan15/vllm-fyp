@@ -491,13 +491,29 @@ What it checks and reports:
 | NIXL metrics | each counter per run and role is `zero`, `nonzero`, `missing`, `missing_before`, `missing_after` or `counter_reset`. NixlConnector registers its counters at 0, so `missing` means not recorded, never zero |
 | Across repetitions | mean, sample SD (n − 1), CV, Student-t 95% CI, min and max of per-run TTFT, TPOT and JCT (mean, P50, P95, P99) and throughput, each with its n; pooled request-level percentiles |
 | Workers | GPU utilization (mean, P50, P95, busy fraction), memory, KV capacity, KV usage, running and waiting requests, samples at the sequence limit, preemptions, queue and prefill times, prefix-cache and cached-token ratios |
-| Variability | CV and relative range per condition and metric (flag > 10%); per-repetition normalized deviation |
+| Variability | CV and relative range per condition and metric (flag > 10%); per-repetition normalized deviation of TTFT, TPOT, JCT and throughput (screen > 5%) |
 | Bottlenecks | approximate TTFT decomposition (below) and an indicative label with its criteria and evidence |
 | Issues | detected problems and standing design caveats that affect the E1 comparison, by severity |
 
 Scheduler statistics come from worker log lines (every 10 s) inside the
 benchmark window. Lines are matched by timestamp against `started-at.txt`
 and the benchmark's `start_unix`/`end_unix`. They are indicative only.
+
+**Metric priority.** TTFT and TPOT are the primary evaluation metrics; JCT
+and throughput are secondary; dispatch timing validates the offered load;
+worker resource measurements (GPU utilization, KV usage, queueing,
+preemptions, NIXL times, prefix-cache hits) are diagnostic context, not
+outcomes. `report.md` and `table_primary.csv`, `table_secondary.csv` and
+`table_diagnostic.csv` follow this order, `variability.csv` carries a
+`metric_class` column, and high CV is a major issue for primary metrics and
+a minor one for secondary metrics.
+
+**Variability screens are descriptive.** "About 2 SD" in the issue list is a
+rough resolvability guideline for a B0–E1 difference with 3 repetitions, not
+a formal significance test. The repetition screen flags a repetition whose
+mean relative deviation (`*_mean_rel_dev`) exceeds 5% for any of TTFT mean
+and P99, TPOT mean and P99, JCT mean and throughput; the `*_n` columns count
+the runs averaged and are not compared with the threshold.
 
 **Confidence intervals.** Each condition's 95% CI is
 `mean ± t(0.975, n − 1) · SD / √n` over its per-run statistics, using
@@ -531,7 +547,8 @@ request populations are flagged as inconsistencies. The first three block
 attribution: such a run has `usable_for_attribution: false` and no
 `largest_component`, in the per-run JSON and in `runs.csv`.
 
-**Bottleneck labels** are indicative heuristics, not causal findings. They
+**Bottleneck labels** are indicative heuristics from fixed thresholds: they
+are neither causal findings nor statistical tests. They
 combine client limitation, preemptions, overload (throughput / dispatch
 < 0.95 or last-decile / first-decile TTFT > 2) and prefill queueing with the
 largest approximate TTFT component. Only complete decompositions without a
@@ -539,6 +556,45 @@ negative residual, an over-full prefill split or differing request
 populations name a component; the label states `(breakdown from k/n runs)`
 when fewer runs qualify. A criterion that cannot be evaluated makes the label
 "insufficient data", listing what is missing.
+
+**TPOT measurement.** The client computes TPOT as (last text-chunk time −
+first text-chunk time) / (output tokens − 1), timed as each streamed line
+arrives, after the proxy. With 16 output tokens the divisor is 15, but fewer
+than 15 token-to-token intervals may be observed: a chunk can carry several
+tokens, and chunks with empty text are not timed, which moves the first or
+last timestamp. Greedy decoding with fixed prompts does not guarantee
+identical tokens or chunk boundaries across runs or between B0 and E1, and
+the client does not record chunk counts, so these effects cannot be
+quantified from existing results. The definition is kept as frozen. TPOT
+starts after the first token, so queueing, prefill and KV transfer fall in
+TTFT; all streamed tokens come from the decode worker. The 16-token setting
+is a prefill-heavy experimental adaptation, not an exact replication of
+PrefillOnly; a 128-token supplementary study is deferred until the TPOT
+evidence from the official campaign has been reviewed.
+
+**TPOT investigation (exploratory).** `analysis/tpot_investigation.py` is a
+read-only companion for TPOT variability (default focus `wl1-x2`; the PBS job
+`scripts/tpot-investigation-b0.pbs` uses `wl1-x1 wl1-x2 wl1-x3`). For every
+condition it compares the between-repetition SD of TPOT mean, P95 and P99
+with the within-run bootstrap SE under three schemes: independent requests;
+whole users (WL1 users share a prompt prefix and spacing); and fixed
+arrival-time blocks (`--block-seconds`, default 2 s). Requests that share
+decode batches or arrive close together are correlated, which the request
+scheme ignores, so its SE is likely too small. Cluster schemes need at least
+10 clusters (WL1 2× has 20 users and 14 two-second blocks), and with so few
+clusters their SE is itself imprecise. The reference range for SD/SE with 3
+runs, 0.16–1.92, assumes independent runs, a normally distributed statistic
+and a true SD equal to the within-run SE (chi-square, 2 df). It is an
+assumption-dependent screen, not a test: a ratio inside it does not
+establish that there is no run-level effect.
+
+For focus runs the script reports the TPOT distribution, slowest requests,
+TPOT by arrival decile, client-observed decode concurrency (a proxy for
+decode batch size) and its rank correlation with TPOT, decode-worker
+inter-token latency, time-per-output-token and tokens-per-step histograms
+(bucket-interpolated), the derived client − server TPOT gap, and worker
+diagnostics. `report.md` lists hypotheses separately from observations and
+asserts none.
 
 **Running on NSCC.** `scripts/retrospective-b0-official.pbs` sets no queue,
 project or resources. Copy them from a CPU-only analysis job that already ran

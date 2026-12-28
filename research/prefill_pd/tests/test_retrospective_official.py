@@ -462,6 +462,83 @@ class NoValidRuns(unittest.TestCase):
         self.assertEqual(ro.data_status(3, 3), "complete")
 
 
+class RepetitionEffects(unittest.TestCase):
+    def runs(self, values):
+        return [
+            {
+                "condition": "c",
+                "repetition": rep,
+                "latency_ms": {
+                    m: {"mean": v, "p50": v, "p95": v, "p99": v}
+                    for m in ("ttft", "tpot", "jct")
+                },
+                "achieved_throughput_req_s": v,
+            }
+            for rep, v in values
+        ]
+
+    def effects(self, values):
+        runs = self.runs(values)
+        cond = {"condition": "c"} | {
+            name: ro.across([ro.SUMMARY_METRICS[name](r) for r in runs])
+            for name in ro.REP_EFFECT_METRICS
+        }
+        return ro.repetition_effects(runs, [cond])
+
+    def test_observation_counts_are_not_deviations(self):
+        # Within 1% of the mean, with 12 observations per metric.
+        rows = self.effects(
+            [(f"rep{i % 3 + 1}", 100.0 + (i % 3 - 1)) for i in range(36)]
+        )
+        for row in rows:
+            self.assertEqual(row["ttft_mean_ms_n"], 12)
+            self.assertEqual(ro.systematic_deviations(row), {})
+
+    def test_real_deviation_is_reported(self):
+        rows = self.effects([("rep1", 90.0), ("rep2", 100.0), ("rep3", 110.0)])
+        devs = ro.systematic_deviations(rows[0])
+        self.assertIn("tpot_p99_ms_mean_rel_dev", devs)
+        self.assertTrue(all(k.endswith("_mean_rel_dev") for k in devs))
+        self.assertEqual(ro.systematic_deviations(rows[1]), {})
+
+    def test_tpot_is_included(self):
+        self.assertIn("tpot_mean_ms", ro.REP_EFFECT_METRICS)
+        self.assertIn("tpot_p99_ms", ro.REP_EFFECT_METRICS)
+
+
+class MetricClasses(unittest.TestCase):
+    def test_classes(self):
+        for name in ("ttft_p99_ms", "tpot_p95_ms", "tpot_mean_ms"):
+            self.assertEqual(ro.metric_class(name), "primary")
+        for name in ("jct_mean_ms", "throughput_req_s", "output_tok_s"):
+            self.assertEqual(ro.metric_class(name), "secondary")
+        self.assertEqual(ro.metric_class("dispatch_qps"), "load validation")
+        self.assertEqual(ro.metric_class("decode_kv_usage_max_pct"), "diagnostic")
+
+    def test_primary_columns_come_first(self):
+        stat = ro.across([10.0, 11.0, 12.0])
+        cond = {
+            "workload": "wl1",
+            "load_label": "x1",
+            "offered_qps": 1.0,
+            "trace_realized_qps": 1.0,
+            "repetitions": ["rep1", "rep2", "rep3"],
+            "runs_valid": 3,
+            "runs_expected": 3,
+            "data_status": "complete",
+            "completion_rate": 1.0,
+        } | {name: stat for name in ro.SUMMARY_METRICS}
+        table = ro.main_table([cond])
+        cols = list(table[0])
+        first_jct = cols.index("JCT mean (ms)")
+        self.assertTrue(
+            all(cols.index(c) < first_jct for c in cols if c.startswith("TPOT"))
+        )
+        primary = list(ro.table_subset(table, ("TTFT", "TPOT"))[0])
+        self.assertFalse(any(c.startswith(("JCT", "Throughput")) for c in primary))
+        self.assertEqual(primary[-1], "Data status")
+
+
 class Bottleneck(unittest.TestCase):
     def test_complete_evidence_gives_hedged_label(self):
         b = ro.bottleneck([bottleneck_run() for _ in range(3)], {})

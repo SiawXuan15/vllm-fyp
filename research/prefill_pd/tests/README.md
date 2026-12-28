@@ -82,6 +82,11 @@ Covered:
     - Present zero-valued NIXL counters are reported as `zero`, not
     `missing`.
     - An existing or in-campaign output directory is refused.
+    - The repetition screen ignores observation counts (`*_n`).
+- **TPOT investigation** (`analysis/tpot_investigation.py`)
+    - It leaves every campaign file unchanged; its per-run TPOT P95 equals
+    the retrospective's; every condition has an SD and a request-level
+    bootstrap SE.
 
 Unit tests:
 
@@ -94,6 +99,9 @@ $WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_error_classification
 # Retrospective: nvidia-smi -q/topo, NIXL missing vs zero, log windowing,
 # Student-t CIs, missing values kept missing, approximate TTFT breakdown.
 $WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_retrospective_official.py
+# TPOT investigation: histogram deltas and quantiles, decode concurrency,
+# request, user-cluster and time-block bootstrap SE, rank correlation.
+$WORKLOAD_PYTHON -m unittest research/prefill_pd/tests/test_tpot_investigation.py
 ```
 
 `reproduce_keepalive_race.py` demonstrates the race and the fix. It is a

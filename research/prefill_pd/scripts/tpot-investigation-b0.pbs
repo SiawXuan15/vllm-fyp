@@ -1,0 +1,111 @@
+#!/bin/bash
+#PBS -N b0-tpot
+#PBS -j oe
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -l select=1:ncpus=1:mem=4gb
+#PBS -l walltime=00:30:00
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# CPU-only, read-only TPOT variability investigation of the official B0
+# campaign (analysis/tpot_investigation.py, docs/official-b0.md §11). Needs no
+# GPU and starts no server. Resources are the CPU-only configuration verified
+# by the retrospective job 26607602.pbs101.
+#
+#   qsub -v EXPECTED_COMMIT=<campaign commit>,ANALYSIS_COMMIT=<checked-out commit> \
+#       $HOME/fyp/vllm-fyp/research/prefill_pd/scripts/tpot-investigation-b0.pbs
+#
+# TPOT_CONDITIONS (default "wl1-x1 wl1-x2 wl1-x3") selects the focus
+# conditions; the uncertainty table always covers every condition. Outputs go
+# to a new directory outside the campaign root; an existing OUTPUT_DIR is
+# refused.
+
+set -euo pipefail
+
+# CPU-only: refuse a GPU allocation rather than hold it idle.
+if [[ -n ${CUDA_VISIBLE_DEVICES:-} ]]; then
+    echo "GPUs assigned ($CUDA_VISIBLE_DEVICES); submit with CPU-only resources" >&2
+    exit 1
+fi
+
+: "${EXPECTED_COMMIT:?qsub -v EXPECTED_COMMIT=...,ANALYSIS_COMMIT=...}"
+: "${ANALYSIS_COMMIT:?qsub -v EXPECTED_COMMIT=...,ANALYSIS_COMMIT=...}"
+
+REPO_DIR="${REPO_DIR:-$HOME/fyp/vllm-fyp}"
+OFFICIAL_ENV="${OFFICIAL_ENV:-$HOME/fyp/official.env}"
+# Only what this job needs: the Python the workload venv was built on, and
+# git. No CUDA and no build environment.
+RETRO_MODULES="${RETRO_MODULES:-python/3.12.1-gcc11 git/2.39.2}"
+
+# Module scripts are not written for nounset.
+set +u
+if ! type module >/dev/null 2>&1; then
+    for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh \
+        "${MODULESHOME:-/nonexistent}/init/bash"; do
+        if [[ -f $init ]]; then
+            # shellcheck source=/dev/null
+            source "$init"
+            break
+        fi
+    done
+fi
+if ! type module >/dev/null 2>&1; then
+    set -u
+    echo "Environment modules are not available in this job" >&2
+    exit 1
+fi
+for mod in $RETRO_MODULES; do
+    if ! module load "$mod"; then
+        set -u
+        echo "module load $mod failed" >&2
+        exit 1
+    fi
+done
+set -u
+
+command -v git >/dev/null || {
+    echo "git not found after loading modules: $RETRO_MODULES" >&2
+    exit 1
+}
+
+# shellcheck source=/dev/null
+source "$OFFICIAL_ENV"
+: "${CAMPAIGN_ROOT:?Set CAMPAIGN_ROOT in $OFFICIAL_ENV}"
+: "${WORKLOAD_PYTHON:?Set WORKLOAD_PYTHON in $OFFICIAL_ENV}"
+OUTPUT_DIR="${OUTPUT_DIR:-${CAMPAIGN_ROOT}-tpot/${PBS_JOBID:-local}}"
+TPOT_CONDITIONS="${TPOT_CONDITIONS:-wl1-x1 wl1-x2 wl1-x3}"
+
+[[ -x $WORKLOAD_PYTHON ]] || {
+    echo "WORKLOAD_PYTHON is not an executable file: $WORKLOAD_PYTHON" >&2
+    exit 1
+}
+"$WORKLOAD_PYTHON" -I -B -c 'import numpy, regex' || {
+    echo "WORKLOAD_PYTHON cannot run or lacks numpy/regex: $WORKLOAD_PYTHON" >&2
+    exit 1
+}
+
+cd "$REPO_DIR"
+[[ $(git rev-parse HEAD) == "$ANALYSIS_COMMIT" ]] || {
+    echo "HEAD $(git rev-parse HEAD) != ANALYSIS_COMMIT $ANALYSIS_COMMIT" >&2
+    exit 1
+}
+git diff --quiet HEAD -- || { echo 'Tracked files differ from HEAD' >&2; exit 1; }
+
+echo "Job ${PBS_JOBID:-local} on $(hostname)"
+echo "campaign=$CAMPAIGN_ROOT expected_commit=$EXPECTED_COMMIT"
+echo "analysis_commit=$ANALYSIS_COMMIT output=$OUTPUT_DIR"
+echo "git=$(command -v git) python=$WORKLOAD_PYTHON modules=$RETRO_MODULES"
+echo "focus=$TPOT_CONDITIONS"
+
+focus=()
+for c in $TPOT_CONDITIONS; do
+    focus+=(--condition "$c")
+done
+
+export PYTHONDONTWRITEBYTECODE=1
+exec "$WORKLOAD_PYTHON" -B research/prefill_pd/analysis/tpot_investigation.py \
+    --campaign-root "$CAMPAIGN_ROOT" \
+    --expected-commit "$EXPECTED_COMMIT" \
+    --output-dir "$OUTPUT_DIR" \
+    "${focus[@]}"

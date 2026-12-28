@@ -35,6 +35,7 @@ FILES = (
     "analysis/error_classification.py",
     "analysis/analyze_results.py",
     "analysis/retrospective_official.py",
+    "analysis/tpot_investigation.py",
     "workloads/request_arrivals.py",
     "workloads/benchmark_pdd.py",
     "workloads/freeze_official_conditions.py",
@@ -1060,6 +1061,26 @@ def test_retrospective(h, work, full):
         and all(name in s["conditions"][0] for name in latency),
         sorted(n for n in latency if f"{n}_ci95_low" not in cond_cols),
     )
+    flagged = {
+        i["finding"].split()[0]: i["evidence"]
+        for i in s["issues"]
+        if "deviates systematically" in i["finding"]
+    }
+    expected = {
+        row["repetition"]
+        for row in s["repetition_effects"]
+        if any(
+            abs(v) > 0.05
+            for k, v in row.items()
+            if k.endswith("_mean_rel_dev") and v is not None
+        )
+    }
+    check(
+        "repetition deviation screen ignores observation counts",
+        set(flagged) == expected
+        and not any(k.endswith("_n") for ev in flagged.values() for k in ev),
+        {"flagged": sorted(flagged), "expected": sorted(expected)},
+    )
     empty = [c for c in s["conditions"] if c["runs_valid"] == 0]
     report = (out / "report.md").read_text()
     if official["complete"]:
@@ -1099,6 +1120,67 @@ def test_retrospective(h, work, full):
     )
 
 
+def test_tpot_investigation(h, work, full):
+    """The TPOT investigation is read-only and agrees with the retrospective."""
+    out = work / "tpot-investigation"
+    before = {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()}
+    r = subprocess.run(
+        [
+            h.python,
+            "-B",
+            str(h.root / "analysis/tpot_investigation.py"),
+            "--root",
+            str(h.root),
+            "--manifest",
+            str(h.root / "configs/official-conditions.json"),
+            "--campaign-root",
+            str(full),
+            "--expected-commit",
+            h.commit,
+            "--output-dir",
+            str(out),
+            "--bootstrap",
+            "200",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    after = {str(p): sha(p) for p in sorted(full.rglob("*")) if p.is_file()}
+    check(
+        "TPOT investigation exits 0", r.returncode == 0, (r.stderr or r.stdout)[-300:]
+    )
+    check("TPOT investigation leaves every campaign file unchanged", before == after)
+    if r.returncode:
+        return
+    t = json.loads((out / "tpot-investigation.json").read_text())
+    retro = json.loads((work / "retrospective/retrospective-summary.json").read_text())
+    p95 = {x["run_id"]: x["latency_ms"]["tpot"]["p95"] for x in retro["runs"]}
+    focus = t["focus_runs"].get("wl1-x2", [])
+    check(
+        "TPOT investigation P95 per run equals the retrospective",
+        bool(focus)
+        and all(
+            abs(f["client_tpot_ms"]["p95"] - p95[f["run_id"]]) < 1e-9 for f in focus
+        ),
+    )
+    check(
+        "TPOT uncertainty covers every condition with SD and bootstrap SE",
+        {row["condition"] for row in t["uncertainty"]}
+        == {c["condition"] for c in retro["conditions"]}
+        and all(
+            row["se_request"] is not None for row in t["uncertainty"] if row["n_runs"]
+        ),
+    )
+    check(
+        "cluster bootstrap with too few clusters is unavailable, not zero",
+        all(
+            row["se_time_block"] is None and row["sd_over_se_time_block"] is None
+            for row in t["uncertainty"]
+            if row["time_blocks_min"] is not None and row["time_blocks_min"] < 10
+        ),
+    )
+
+
 def _edit_result(d, key, value):
     data = json.loads((d / "result.json").read_text())
     data["results"][1][key] = value
@@ -1134,6 +1216,7 @@ def main():
     test_failure_classification(h, work)
     test_posthoc_tamper(h, work, full)
     test_retrospective(h, work, full)
+    test_tpot_investigation(h, work, full)
     failed = [name for name, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     for name in failed:

@@ -14,13 +14,16 @@ Outputs (OUTPUT_DIR must not exist):
   retrospective-summary.json  everything below, machine-readable
   report.md                   checks, headline table and issues
   table_main.csv              publication table, "mean ± SD" strings
+  table_primary.csv           TTFT and TPOT (primary metrics)
+  table_secondary.csv         JCT, throughput, completion, dispatch QPS
+  table_diagnostic.csv        worker resource measurements (diagnostic)
   conditions.csv              per condition: mean, SD, CV, 95% CI, min, max
   runs.csv                    per selected run: all scalar results
   arrival_timing.csv          per run: arrival error and dispatch rates
   workers.csv                 per run and role: GPU, KV, queueing, prefix cache
   nixl_metrics.csv            per run, role and metric: missing versus zero
   ttft_breakdown.csv          per condition: where client TTFT is spent
-  variability.csv             per condition and metric: CV and range
+  variability.csv             per condition and metric: CV, range, class
   repetition_effects.csv      per repetition: normalized deviation
   environment.csv             per repetition: hardware and software identity
   issues.csv                  findings relevant to the E1 comparison
@@ -1036,6 +1039,28 @@ SUMMARY_METRICS = {
     "send_lag_p99_ms": lambda r: to_ms(r["timing"]["send_lag_s"]["p99"]),
     "drain_s": lambda r: r["completion"].get("drain_s"),
 }
+# Presentation priority: TTFT and TPOT are the primary metrics, JCT and
+# throughput secondary, dispatch timing validates the load, and worker
+# resource measurements are diagnostic only.
+PRIMARY_METRICS = ("ttft", "tpot")
+SECONDARY_METRICS = ("jct",)
+
+
+def metric_class(name):
+    head = name.split("_")[0]
+    if head in PRIMARY_METRICS:
+        return "primary"
+    if head in SECONDARY_METRICS or name in (
+        "throughput_req_s",
+        "input_tok_s",
+        "output_tok_s",
+    ):
+        return "secondary"
+    if name in ("dispatch_qps", "arrival_error_p99_ms", "send_lag_p99_ms", "drain_s"):
+        return "load validation"
+    return "diagnostic"
+
+
 WORKER_METRICS = (
     "gpu_util_mean_pct",
     "gpu_busy_fraction",
@@ -1098,6 +1123,7 @@ def condition_tables(runs, pooled, manifest, cv_limit):
                 {
                     "condition": cond["id"],
                     "metric": name,
+                    "metric_class": metric_class(name),
                     "n": s["n"],
                     "n_missing": s["n_missing"],
                     "mean": s["mean"],
@@ -1239,20 +1265,36 @@ def bottleneck(reps, entry):
     }
 
 
+REP_EFFECT_METRICS = (
+    "ttft_mean_ms",
+    "ttft_p99_ms",
+    "tpot_mean_ms",
+    "tpot_p99_ms",
+    "jct_mean_ms",
+    "throughput_req_s",
+)
+REL_DEV = "_mean_rel_dev"
+REP_EFFECT_LIMIT = 0.05
+
+
 def repetition_effects(runs, conditions):
-    """Mean of (run value / condition mean) per repetition and metric."""
+    """Mean of (run value / condition mean) per repetition and metric.
+
+    `<metric>_mean_rel_dev` is the deviation; `<metric>_n` counts the runs
+    it averages and is not a deviation.
+    """
     means = {c["condition"]: c for c in conditions}
     rows = []
     for rep in sorted({r["repetition"] for r in runs}):
         row = {"repetition": rep}
-        for name in ("ttft_mean_ms", "ttft_p99_ms", "jct_mean_ms", "throughput_req_s"):
+        for name in REP_EFFECT_METRICS:
             rel = []
             for r in runs:
                 m = means[r["condition"]][name]["mean"]
                 v = SUMMARY_METRICS[name](r)
                 if r["repetition"] == rep and m and v is not None:
                     rel.append(v / m - 1)
-            row[f"{name}_mean_rel_dev"] = statistics.mean(rel) if rel else None
+            row[f"{name}{REL_DEV}"] = statistics.mean(rel) if rel else None
             row[f"{name}_n"] = len(rel)
         rows.append(row)
     return rows
@@ -1261,6 +1303,15 @@ def repetition_effects(runs, conditions):
 # --------------------------------------------------------------------------
 # 10. Issues for the E1 comparison
 # --------------------------------------------------------------------------
+
+
+def systematic_deviations(row, limit=REP_EFFECT_LIMIT):
+    """Relative deviations above the limit; observation counts are ignored."""
+    return {
+        k: v
+        for k, v in row.items()
+        if k.endswith(REL_DEV) and v is not None and abs(v) > limit
+    }
 
 
 def issue(severity, area, finding, evidence=None, impact=""):
@@ -1505,33 +1556,37 @@ def collect_issues(ctx):
                 "Check that E1 shows comparable dispatch accuracy.",
             )
         )
-    high = [
-        (v["condition"], v["metric"], round(v["cv"], 3))
-        for v in ctx["variability"]
-        if v["high_variability"]
-        and v["metric"] not in ("arrival_error_p99_ms", "send_lag_p99_ms", "drain_s")
-    ]
-    if high:
-        out.append(
-            issue(
-                "major",
-                "variability",
-                f"Metrics with CV > {ctx['cv_limit']:.0%} across repetitions",
-                high,
-                "Differences smaller than about 2 SD at these conditions are not "
-                "resolvable with 3 repetitions.",
+    for cls, severity in (("primary", "major"), ("secondary", "minor")):
+        high = [
+            (v["condition"], v["metric"], round(v["cv"], 3))
+            for v in ctx["variability"]
+            if v["high_variability"] and v["metric_class"] == cls
+        ]
+        if high:
+            out.append(
+                issue(
+                    severity,
+                    "variability",
+                    f"{cls.capitalize()} metrics with CV > {ctx['cv_limit']:.0%} "
+                    "across repetitions",
+                    high,
+                    "As a rough guideline, a B0–E1 difference smaller than about "
+                    "2 SD at these conditions is unlikely to be resolvable with 3 "
+                    "repetitions. This is not a formal significance test.",
+                )
             )
-        )
     for row in ctx["rep_effects"]:
-        devs = {k: v for k, v in row.items() if k != "repetition" and v is not None}
-        if any(abs(v) > 0.05 for v in devs.values()):
+        devs = systematic_deviations(row)
+        if devs:
             out.append(
                 issue(
                     "minor",
                     "variability",
-                    f"{row['repetition']} deviates systematically (> 5%)",
+                    f"{row['repetition']} deviates systematically "
+                    f"(> {REP_EFFECT_LIMIT:.0%})",
                     devs,
-                    "A repetition-level (node or time) effect contributes to SD.",
+                    "A repetition-level (node or time) effect may contribute to "
+                    "the SD; this is a descriptive screen, not a test.",
                 )
             )
     clocks = [
@@ -1587,9 +1642,12 @@ def collect_issues(ctx):
         issue(
             "info",
             "measurement",
-            "TPOT uses 15 inter-token intervals (16 output tokens)",
-            "Client-side token timestamps include proxy streaming",
-            "TPOT is noisy; TTFT and JCT are the primary metrics.",
+            "TPOT divides the first-to-last text-chunk span by 15 (16 tokens)",
+            "Client-side chunk timestamps include proxy streaming; chunks with "
+            "several tokens or empty text mean fewer than 15 intervals may be "
+            "observed, and chunk counts are not recorded",
+            "TPOT is a primary metric; its tail percentiles rest on few "
+            "requests per run and vary more than its mean.",
         ),
         issue(
             "info",
@@ -1607,9 +1665,9 @@ def collect_issues(ctx):
 # --------------------------------------------------------------------------
 
 
-def latency_columns(f, c):
+def latency_columns(f, c, metrics=("ttft", "tpot", "jct")):
     cols = {}
-    for m in ("ttft", "tpot", "jct"):
+    for m in metrics:
         for stat in LATENCY_STATS:
             name = f"{m.upper()} {'mean' if stat == 'mean' else stat.upper()}"
             cols[f"{name} (ms)"] = f(f"{m}_{stat}_ms")
@@ -1617,8 +1675,16 @@ def latency_columns(f, c):
     return cols
 
 
+ID_COLUMNS = ("Workload", "Load", "Offered QPS", "Realized QPS")
+STATUS_COLUMNS = ("n (runs)", "Runs expected", "Data status")
+
+
 def main_table(conditions):
-    """Publication table: mean ± sample SD, Student-t 95% CI and n."""
+    """Publication table: mean ± sample SD, Student-t 95% CI and n.
+
+    Columns run from primary (TTFT, TPOT) to secondary (JCT, throughput) to
+    load validation (dispatch QPS).
+    """
     rows = []
     for c in conditions:
         n = c["runs_expected"]
@@ -1632,19 +1698,65 @@ def main_table(conditions):
                 "Load": c["load_label"],
                 "Offered QPS": f"{c['offered_qps']:.6g}",
                 "Realized QPS": f"{c['trace_realized_qps']:.6g}",
-                "Dispatch QPS": f("dispatch_qps"),
+                **latency_columns(f, c, PRIMARY_METRICS),
+                **latency_columns(f, c, SECONDARY_METRICS),
                 "Throughput (req/s)": f("throughput_req_s"),
                 "Throughput 95% CI": ci_text(c["throughput_req_s"]),
                 "Completion": f"{c['completion_rate']:.4f}"
                 if c["completion_rate"] is not None
                 else "n/a",
-                **latency_columns(f, c),
+                "Dispatch QPS": f("dispatch_qps"),
                 "n (runs)": c["runs_valid"],
                 "Runs expected": n,
                 "Data status": c["data_status"],
             }
         )
     return rows
+
+
+def table_subset(table, prefixes):
+    """Identity and status columns plus those starting with a prefix."""
+    out = []
+    for row in table:
+        keep = {k: row[k] for k in ID_COLUMNS}
+        keep |= {k: v for k, v in row.items() if k.startswith(prefixes)}
+        keep |= {k: row[k] for k in STATUS_COLUMNS}
+        out.append(keep)
+    return out
+
+
+DIAGNOSTIC_COLUMNS = (
+    ("decode GPU util (%)", "decode_gpu_util_mean_pct"),
+    ("prefill GPU util (%)", "prefill_gpu_util_mean_pct"),
+    ("decode KV max (%)", "decode_kv_usage_max_pct"),
+    ("prefill waiting max", "prefill_waiting_max"),
+    ("decode waiting max", "decode_waiting_max"),
+    ("preemptions (decode)", "decode_preemptions"),
+    ("NIXL xfer mean (s)", "decode_nixl_xfer_time_seconds_mean_s"),
+    ("prefix hit (prefill)", "prefill_local_prefix_hit_ratio"),
+)
+
+
+def diagnostic_table(conditions):
+    """Worker resource measurements: diagnostic context, not outcomes."""
+    rows = []
+    for c in conditions:
+        row = {
+            "Workload": c["workload"].upper(),
+            "Load": c["load_label"],
+        }
+        for title, key in DIAGNOSTIC_COLUMNS:
+            row[title] = pm(c[key], c["runs_expected"])
+        row["Data status"] = c["data_status"]
+        rows.append(row)
+    return rows
+
+
+def md_table(rows):
+    head = list(rows[0]) if rows else []
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    lines += ["| " + " | ".join(str(r[h]) for h in head) + " |" for r in rows]
+    return lines
 
 
 def condition_rows(conditions):
@@ -1840,6 +1952,8 @@ def report_md(ctx, table, issues):
         "",
         "## Results",
         "",
+        "Primary metrics are TTFT and TPOT; JCT and throughput are secondary; "
+        "worker resource measurements are diagnostic context only. "
         "Mean ± sample SD (n − 1) of per-run statistics across repetitions. "
         "95% CI = mean ± t(0.975, n − 1) · SD / √n with Student's t "
         "(n = 3: t = 4.303, half-width ≈ 2.48 SD). The intervals describe "
@@ -1847,18 +1961,32 @@ def report_md(ctx, table, issues):
         "runs; `n/a` means not available, never zero.",
         "",
     ]
-    head = list(table[0]) if table else []
-    lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    lines += ["| " + " | ".join(str(r[h]) for h in head) + " |" for r in table]
+    lines += ["### Primary metrics: TTFT and TPOT", ""]
+    lines += md_table(table_subset(table, ("TTFT", "TPOT")))
+    lines += ["", "### Secondary metrics: JCT and throughput", ""]
+    lines += md_table(
+        table_subset(table, ("JCT", "Throughput", "Completion", "Dispatch"))
+    )
+    lines += [
+        "",
+        "### Diagnostic measurements (context, not outcomes)",
+        "",
+        "Means across repetitions of per-run worker measurements. They help "
+        "explain the primary metrics; they are not evaluation outcomes. Queue "
+        "and KV occupancy come from 10 s log samples.",
+        "",
+    ]
+    lines += md_table(diagnostic_table(ctx["conditions"]))
     lines += [
         "",
         "## Bottleneck indications (heuristic, not causal)",
         "",
-        "Labels combine overload, queueing and preemption criteria with an "
-        "approximate TTFT decomposition built from differences of measured "
-        "means. The `unattributed_residual` is not measured proxy overhead "
-        "and may be negative. Criteria that could not be evaluated are listed "
-        "as missing.",
+        "Labels are indicative heuristics from fixed thresholds: they are not "
+        "causal findings and not statistical tests. They combine overload, "
+        "queueing and preemption criteria with an approximate TTFT "
+        "decomposition built from differences of measured means. The "
+        "`unattributed_residual` is not measured proxy overhead and may be "
+        "negative. Criteria that could not be evaluated are listed as missing.",
         "",
     ]
     for c in ctx["conditions"]:
@@ -2092,6 +2220,12 @@ def main():
     write_text(out / "campaign-fingerprint.json", json.dumps(before, indent=1) + "\n")
     write_text(out / "report.md", report_md(ctx, table, issues))
     write_csv(out / "table_main.csv", table)
+    write_csv(out / "table_primary.csv", table_subset(table, ("TTFT", "TPOT")))
+    write_csv(
+        out / "table_secondary.csv",
+        table_subset(table, ("JCT", "Throughput", "Completion", "Dispatch")),
+    )
+    write_csv(out / "table_diagnostic.csv", diagnostic_table(conditions))
     write_csv(out / "conditions.csv", condition_rows(conditions))
     write_csv(out / "runs.csv", [run_row(r) for r in runs])
     write_csv(out / "arrival_timing.csv", [timing_row(r) for r in runs])
