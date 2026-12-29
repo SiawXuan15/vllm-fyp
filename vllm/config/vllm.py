@@ -73,6 +73,9 @@ else:
 
 logger = init_logger(__name__)
 
+# Largest chunk of the E1 compiled-prefill custom op (VLLM_HYBRID_PREFILL_IMPL=op).
+HYBRID_PREFILL_MAX_OP_CHUNK_SIZE = 4096
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -2307,7 +2310,7 @@ class VllmConfig:
                 custom_ops.append("+quant_fp8")
 
         self._verify_kv_transfer_compat()
-        self.get_hybrid_prefill_chunk_size()
+        self.get_hybrid_prefill_mode()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
@@ -2319,8 +2322,74 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
 
+    def get_hybrid_prefill_mode(self) -> tuple[str, int]:
+        """Resolve the producer-only E1 MLP prototype as (impl, chunk size).
+
+        impl is "none", "eager" (the Python chunk loop; --enforce-eager only)
+        or "op": every LlamaMLP runs as one opaque custom op, which compiled
+        graphs and CUDA graphs treat as a single node. Its chunk size is a
+        maximum: rows are split into ceil(n / C) balanced chunks, and 0
+        inserts the op without chunking.
+        """
+        impl = envs.VLLM_HYBRID_PREFILL_IMPL
+        if impl not in ("eager", "op"):
+            raise ValueError("VLLM_HYBRID_PREFILL_IMPL must be eager or op")
+        if impl == "eager":
+            chunk_size = self.get_hybrid_prefill_chunk_size()
+            return ("eager", chunk_size) if chunk_size else ("none", 0)
+
+        chunk_size = envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE
+        if not 0 <= chunk_size <= HYBRID_PREFILL_MAX_OP_CHUNK_SIZE:
+            raise ValueError(
+                "VLLM_HYBRID_PREFILL_IMPL=op requires 0 <= "
+                f"VLLM_HYBRID_PREFILL_CHUNK_SIZE <= {HYBRID_PREFILL_MAX_OP_CHUNK_SIZE}"
+            )
+        kv_config = self.kv_transfer_config
+        if (
+            kv_config is None
+            or not kv_config.is_kv_producer
+            or kv_config.is_kv_consumer
+        ):
+            return ("none", 0)
+
+        model = self.model_config
+        parallel = self.parallel_config
+        offload = self.offload_config
+        if (
+            model is None
+            or model.hf_config.model_type != "llama"
+            or model.architectures != ["LlamaForCausalLM"]
+            or model.model_impl not in ("auto", "vllm")
+            or model.model_class_overrides
+            or model.runner_type != "generate"
+            or model.dtype != torch.bfloat16
+            or model.quantization is not None
+            or self.quant_config is not None
+            or getattr(model.hf_config, "mlp_bias", False)
+            or getattr(model.hf_config, "hidden_act", None) != "silu"
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or offload.uva.cpu_offload_gb > 0
+            or offload.prefetch.offload_group_size > 0
+            or self.lora_config is not None
+            or self.speculative_config is not None
+        ):
+            raise ValueError(
+                "VLLM_HYBRID_PREFILL_IMPL=op requires native unquantized BF16 "
+                "LlamaForCausalLM with silu MLPs and mlp_bias=False, TP=PP=DP=1, "
+                "no context parallelism or weight offloading, and no "
+                "model-class overrides, pooling, LoRA or speculative decoding "
+                "(E1 compiled-prefill prototype)."
+            )
+        return ("op", chunk_size)
+
     def get_hybrid_prefill_chunk_size(self) -> int:
         """Resolve and validate the producer-only E1 MLP prototype."""
+        if envs.VLLM_HYBRID_PREFILL_IMPL != "eager":
+            return 0
         chunk_size = envs.VLLM_HYBRID_PREFILL_CHUNK_SIZE
         if chunk_size < 0:
             raise ValueError("VLLM_HYBRID_PREFILL_CHUNK_SIZE must be nonnegative")

@@ -1,0 +1,200 @@
+#!/bin/bash
+#PBS -N e1-memory-budget
+#PBS -l select=1:ngpus=1
+#PBS -l walltime=01:30:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Exploratory, memory-only investigation of the existing eager E1 (fixed
+# 4096-row chunks) on one PBS-assigned A100. For each token budget
+# (max_num_batched_tokens) the E1-off and E1-on prefill workers start in fresh
+# processes with identical settings (serve-e1.sh, E1_EXEC_MODE=eager, both
+# --enforce-eager, NIXL producer role, B0's model, dtype, context length,
+# max_num_seqs and gpu_memory_utilization); only the chunk size differs. Each
+# worker is stopped once healthy: no requests are served and nothing is timed.
+# DEBUG logging prints vLLM's memory profile. Arm order alternates across
+# budgets. A pre-run check (precheck.json) skips budgets that cannot fit the
+# model's context length and GPU memory. The official 8192-token benchmark
+# configuration is not changed, and these startup measurements do not predict
+# compiled performance. Analyzer: analyze_memory_budget.py.
+set -eo pipefail
+: "${PBS_JOBID:?Run only in a scheduled PBS allocation}"
+: "${CUDA_VISIBLE_DEVICES:?PBS must assign CUDA_VISIBLE_DEVICES}"
+assigned_devices=$CUDA_VISIBLE_DEVICES
+case "$assigned_devices" in
+  *,*) echo "Expected one PBS-assigned GPU" >&2; exit 1 ;;
+esac
+
+# shellcheck disable=SC1091
+source "$HOME/fyp/activate-build.sh"
+# shellcheck disable=SC1091
+source "$HOME/fyp/b0.env"
+set -u
+export CUDA_VISIBLE_DEVICES="$assigned_devices"
+export B0_REPO="$HOME/fyp/vllm-fyp"
+export E1_REPO="$HOME/fyp/vllm-e1"
+export E1_PY="$B0_REPO/.venv/bin/python"
+export E1_PIN=b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0
+export PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 HF_HUB_OFFLINE=1
+unset VLLM_HYBRID_PREFILL_IMPL E1_PREFILL_IMPL E1_PROBE_DIR E1_GPU_MEMORY_UTILIZATION
+WORKLOAD_PYTHON=${WORKLOAD_PYTHON:-$HOME/.venvs/prefill-workloads/bin/python}
+read -r -a BUDGETS <<< "${E1_MEMORY_BUDGETS:-8192 16384 32768 65536}"
+CHUNK=4096
+STARTUP_TIMEOUT=${E1_STARTUP_TIMEOUT:-900}
+PREFILL_PORT=${E1_PREFILL_PORT:-8310}
+export E1_PREFILL_PORT=$PREFILL_PORT E1_EXEC_MODE=eager E1_GPU=$assigned_devices
+[[ $MAX_BATCHED_TOKENS == 8192 ]] || {
+    echo "b0.env must keep the official MAX_BATCHED_TOKENS=8192" >&2; exit 1; }
+
+ROOT="$E1_REPO/research/prefill_pd"
+SERVE="$ROOT/scripts/serve-e1.sh"
+ANALYZER="$ROOT/analysis/analyze_memory_budget.py"
+result_dir="$HOME/fyp/e1-memory-budget/$PBS_JOBID"
+mkdir -p "$(dirname "$result_dir")"
+mkdir "$result_dir"
+export VLLM_CACHE_ROOT="$result_dir/vllm-cache"
+
+git -C "$E1_REPO" rev-parse HEAD > "$result_dir/commit.txt"
+git -C "$E1_REPO" status --short > "$result_dir/status.txt"
+git -C "$B0_REPO" rev-parse HEAD > "$result_dir/b0-commit.txt"
+test -s "$E1_REPO/e1-artifacts.paths"
+changed=$(git -C "$E1_REPO" diff --name-only "$E1_PIN" -- vllm)
+allowed=$'vllm/config/vllm.py\nvllm/envs.py\nvllm/model_executor/models/llama.py'
+[[ "$changed" == "$allowed" ]] || { echo "Unexpected E1 vllm changes" >&2; exit 1; }
+cp "$SERVE" "$ANALYZER" "$ROOT/scripts/e1-memory-budget.pbs" "$result_dir/"
+for name in MODEL DTYPE MAX_MODEL_LEN MAX_NUM_SEQS GPU_MEMORY_UTILIZATION CHUNK \
+    assigned_devices; do
+    printf '%s=%q\n' "$name" "${!name}"
+done > "$result_dir/config.env"
+printf 'BUDGETS=%q\n' "${BUDGETS[*]}" >> "$result_dir/config.env"
+nvidia-smi -q > "$result_dir/gpu-info.txt"
+total_mib=$(nvidia-smi -i "$assigned_devices" --query-gpu=memory.total \
+    --format=csv,noheader,nounits | head -1)
+
+# Compatibility with the context length and GPU memory, before any startup.
+"$WORKLOAD_PYTHON" -I - "$MODEL" "$MAX_MODEL_LEN" "$MAX_NUM_SEQS" \
+    "$GPU_MEMORY_UTILIZATION" "$total_mib" "${BUDGETS[@]}" \
+    > "$result_dir/precheck.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+model, max_len, seqs, util, total_mib, *budgets = sys.argv[1:]
+max_len, seqs, util = int(max_len), int(seqs), float(util)
+cfg = json.loads((Path(model) / "config.json").read_text())
+hidden, inter = cfg["hidden_size"], cfg["intermediate_size"]
+heads = cfg["num_attention_heads"]
+head_dim = cfg.get("head_dim") or hidden // heads
+kv_heads = cfg.get("num_key_value_heads", heads)
+weights = sum(p.stat().st_size for p in Path(model).glob("*.safetensors"))
+kv_per_token = 2 * cfg["num_hidden_layers"] * kv_heads * head_dim * 2
+requested = util * int(total_mib) * 2**20
+margin = 2 * 2**30
+rows = []
+for b in map(int, budgets):
+    mlp_peak = b * 3 * inter * 2  # unchunked gate_up (2I) + activation (I), BF16
+    min_kv = kv_per_token * max_len  # one request at the full context length
+    reasons = []
+    if not seqs <= b <= seqs * max_len:
+        reasons.append("budget outside [max_num_seqs, max_num_seqs * max_model_len]")
+    if weights + mlp_peak + min_kv + margin > requested:
+        reasons.append("weights + unchunked MLP peak + one full-context KV > budget")
+    rows.append(dict(budget=b, feasible=not reasons, reasons=reasons,
+                     predicted_unchunked_mlp_peak_bytes=mlp_peak))
+print(json.dumps(dict(
+    weights_bytes=weights, kv_bytes_per_token=kv_per_token,
+    min_kv_bytes_full_context=kv_per_token * max_len, requested_bytes=requested,
+    margin_bytes=margin, max_model_len=max_len, max_num_seqs=seqs,
+    hidden_size=hidden, intermediate_size=inter, budgets=rows), indent=2))
+PY
+mapfile -t FEASIBLE < <("$WORKLOAD_PYTHON" -I -c '
+import json, sys
+for r in json.load(open(sys.argv[1]))["budgets"]:
+    if r["feasible"]:
+        print(r["budget"])' "$result_dir/precheck.json")
+echo "Feasible budgets: ${FEASIBLE[*]:-none}"
+
+PID=""
+MONITOR_PID=""
+stop_all() {
+    if [[ -n $MONITOR_PID ]]; then
+        kill "$MONITOR_PID" 2>/dev/null || true
+        wait "$MONITOR_PID" 2>/dev/null || true
+        MONITOR_PID=""
+    fi
+    if [[ -n $PID ]]; then
+        kill -TERM -- "-$PID" 2>/dev/null || true
+        local deadline=$((SECONDS + 60))
+        while (( SECONDS < deadline )) && kill -0 -- "-$PID" 2>/dev/null; do sleep 1; done
+        kill -KILL -- "-$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+        PID=""
+    fi
+}
+trap 'stop_all' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+gpu_idle() {
+    local deadline=$((SECONDS + 120)) used
+    while (( SECONDS < deadline )); do
+        used=$(nvidia-smi -i "$assigned_devices" --query-gpu=memory.used \
+            --format=csv,noheader,nounits | head -1)
+        (( used < 1024 )) && return 0
+        sleep 5
+    done
+    echo "GPU still holds ${used} MiB" >&2
+    return 1
+}
+
+# run_one BUDGET ARM CHUNK: one fresh prefill worker; writes outcome.json.
+run_one() {
+    local budget=$1 arm=$2 chunk=$3 d="$result_dir/b$1-$2" outcome=failed
+    local deadline
+    mkdir "$d"
+    gpu_idle || { echo '{"outcome":"gpu_not_idle"}' > "$d/outcome.json"; return 0; }
+    nvidia-smi -i "$assigned_devices" -lms 500 --query-gpu=timestamp,memory.used \
+        --format=csv,noheader,nounits > "$d/gpu.csv" &
+    MONITOR_PID=$!
+    env MAX_BATCHED_TOKENS="$budget" E1_PREFILL_CHUNK_SIZE="$chunk" \
+        VLLM_LOGGING_LEVEL=DEBUG setsid bash "$SERVE" prefill > "$d/prefill.log" 2>&1 &
+    PID=$!
+    deadline=$((SECONDS + STARTUP_TIMEOUT))
+    while (( SECONDS < deadline )); do
+        if curl -fsS --max-time 3 "http://127.0.0.1:$PREFILL_PORT/health" \
+            > /dev/null 2>&1; then
+            outcome=healthy
+            break
+        fi
+        kill -0 "$PID" 2>/dev/null || { outcome=exited; break; }
+        sleep 5
+    done
+    [[ $outcome == failed ]] && outcome=startup_timeout
+    if [[ $outcome == healthy ]]; then
+        curl -fsS --max-time 15 "http://127.0.0.1:$PREFILL_PORT/metrics" \
+            > "$d/metrics.txt" || true
+    fi
+    printf '{"outcome":"%s","budget":%d,"arm":"%s","chunk":%d,"seconds":%d}\n' \
+        "$outcome" "$budget" "$arm" "$chunk" "$((SECONDS - deadline + STARTUP_TIMEOUT))" \
+        > "$d/outcome.json"
+    stop_all
+}
+
+i=0
+for budget in "${FEASIBLE[@]}"; do
+    if (( i % 2 == 0 )); then order=("off 0" "on $CHUNK"); else order=("on $CHUNK" "off 0"); fi
+    for spec in "${order[@]}"; do
+        read -r arm chunk <<< "$spec"
+        echo "=== budget $budget, $arm (chunk $chunk) ==="
+        run_one "$budget" "$arm" "$chunk"
+    done
+    i=$((i + 1))
+done
+
+status=0
+"$WORKLOAD_PYTHON" -I "$ANALYZER" "$result_dir" || status=$?
+echo "E1 memory budget investigation finished (status $status): $result_dir"
+exit "$status"

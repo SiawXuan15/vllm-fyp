@@ -17,6 +17,14 @@ wraps ``Worker.execute_model``, outside the compiled model, and appends one
 ``{"kind": "step"}`` record per scheduler step with its scheduled token count,
 plus one ``{"kind": "exec"}`` record with the worker's resolved execution mode.
 Module records keep their original format (no ``kind`` key).
+
+``E1_PROBE_OP=1`` (compiled prefill worker with ``VLLM_HYBRID_PREFILL_IMPL=op``
+only) wraps the custom op's Python body, ``LlamaMLP.hybrid_prefill_forward``,
+and the ``LlamaMLP._forward`` calls it makes. Compiled graphs call that body
+as an opaque op, so Dynamo never traces the wrappers; CUDA-graph replays skip
+it, so replayed batches have no op records. One ``{"kind": "op_forward"}``
+record is appended per model forward that ran the op (all layers), and pending
+records are flushed at every scheduler-step boundary.
 """
 
 import json
@@ -29,6 +37,7 @@ _OUT_DIR = os.environ.get("E1_PROBE_DIR")
 _LABEL = os.environ.get("E1_PROBE_LABEL", "worker")
 _MODULES = os.environ.get("E1_PROBE_MODULES", "1") != "0"
 _STEPS = os.environ.get("E1_PROBE_STEPS", "0") == "1"
+_OP = os.environ.get("E1_PROBE_OP", "0") == "1"
 
 
 class E1Probe:
@@ -105,6 +114,92 @@ class _Recorder:
 
 
 _recorder = _Recorder()
+
+
+class _OpRecorder:
+    """Per-forward summary of custom-op calls; a new forward starts at layer 0."""
+
+    def __init__(self) -> None:
+        self.ids: dict[int, int] = {}
+        self.forward: dict | None = None
+        self.call: dict | None = None
+
+    def flush(self) -> None:
+        f, self.forward = self.forward, None
+        if f is None:
+            return
+        order = f.pop("order")
+        f["layers"] = len(order)
+        f["order_sequential"] = bool(order) and order == list(
+            range(order[0], order[0] + len(order))
+        )
+        f["rows"] = sorted(f["rows"])
+        f["chunk_sizes"] = sorted(f["chunk_sizes"])
+        f["chunkings"] = sorted(list(c) for c in f["chunkings"])
+        _recorder._write(f)
+
+    def op_start(self, module, x) -> None:
+        ordinal = self.ids.setdefault(id(module), len(self.ids))
+        if ordinal == 0 or self.forward is None:
+            self.flush()
+            self.forward = {
+                "kind": "op_forward",
+                "t0": time.time(),
+                "calls": 0,
+                "order": [],
+                "rows": set(),
+                "chunk_sizes": set(),
+                "chunkings": set(),
+                "max_chunk_rows": 0,
+                "calls_outside_op": 0,
+            }
+        self.call = {"ordinal": ordinal, "chunks": []}
+        self.forward["rows"].add(int(x.shape[0]))
+        self.forward["chunk_sizes"].add(int(module.hybrid_prefill_chunk_size))
+
+    def chunk(self, x) -> None:
+        if self.call is None:
+            if self.forward is not None:
+                self.forward["calls_outside_op"] += 1
+            return
+        self.call["chunks"].append(int(x.shape[0]))
+
+    def op_end(self) -> None:
+        c, f = self.call, self.forward
+        self.call = None
+        if c is None or f is None:
+            return
+        f["calls"] += 1
+        f["order"].append(c["ordinal"])
+        f["chunkings"].add(tuple(c["chunks"]))
+        f["max_chunk_rows"] = max(f["max_chunk_rows"], *c["chunks"], 0)
+        f["t1"] = time.time()
+
+
+_op_recorder = _OpRecorder()
+
+
+def install_op_recorder(mlp_cls) -> None:
+    """Record the custom op body of ``mlp_cls``; outputs are returned unchanged."""
+    op_body, mlp_body = mlp_cls.hybrid_prefill_forward, mlp_cls._forward
+
+    def hybrid_prefill_forward(self, x):
+        _op_recorder.op_start(self, x)
+        try:
+            return op_body(self, x)
+        finally:
+            _op_recorder.op_end()
+
+    def _forward(self, x):
+        _op_recorder.chunk(x)
+        return mlp_body(self, x)
+
+    hybrid_prefill_forward.__wrapped__ = op_body
+    _forward.__wrapped__ = mlp_body
+    mlp_cls.hybrid_prefill_forward = hybrid_prefill_forward
+    mlp_cls._forward = _forward
+
+
 _classes: tuple | None = None
 
 
@@ -139,7 +234,7 @@ def _post_hook(module, args, output):
 def exec_record(vllm_config) -> dict:
     """The execution mode the worker actually resolved."""
     compilation = vllm_config.compilation_config
-    return {
+    record = {
         "kind": "exec",
         "t0": time.time(),
         "enforce_eager": bool(vllm_config.model_config.enforce_eager),
@@ -149,6 +244,15 @@ def exec_record(vllm_config) -> dict:
         ),
         "hybrid_prefill_chunk_size": int(vllm_config.get_hybrid_prefill_chunk_size()),
     }
+    mode = getattr(vllm_config, "get_hybrid_prefill_mode", None)
+    if mode is not None:
+        impl, chunk = mode()
+        record["hybrid_prefill_impl"] = impl
+        record["hybrid_prefill_mode_chunk_size"] = int(chunk)
+        record["max_cudagraph_capture_size"] = getattr(
+            compilation, "max_cudagraph_capture_size", None
+        )
+    return record
 
 
 def install_step_recorder(worker_cls) -> None:
@@ -164,8 +268,10 @@ def install_step_recorder(worker_cls) -> None:
         if not state["exec_written"]:
             state["exec_written"] = True
             _recorder._write(exec_record(self.vllm_config))
+        _op_recorder.flush()
         t0 = time.time()
         output = original(self, scheduler_output, *args, **kwargs)
+        _op_recorder.flush()
         _recorder._write(
             {
                 "kind": "step",
@@ -189,3 +295,7 @@ if _OUT_DIR:
         from vllm.v1.worker.gpu_worker import Worker
 
         install_step_recorder(Worker)
+    if _OP:
+        from vllm.model_executor.models.llama import LlamaMLP
+
+        install_op_recorder(LlamaMLP)

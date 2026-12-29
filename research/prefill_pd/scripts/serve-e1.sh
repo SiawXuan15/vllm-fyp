@@ -13,7 +13,13 @@
 # Optional: E1_PROBE_DIR (correctness runs only), E1_GPU_MEMORY_UTILIZATION.
 #   E1_EXEC_MODE: eager (default; both workers --enforce-eager, as in every
 #     run before the mixed mode existed) or mixed (eager prefill, decode with
-#     vLLM's default torch.compile and CUDA graphs, as in compiled B0).
+#     vLLM's default torch.compile and CUDA graphs, as in compiled B0) or
+#     compiled (both workers with vLLM's default torch.compile and CUDA graphs).
+#   E1_PREFILL_IMPL: eager (default; the Python chunk loop, eager or mixed
+#     mode only) or op (compiled mode only: the prefill worker runs every
+#     LlamaMLP as an opaque custom op with balanced chunks of at most
+#     E1_PREFILL_CHUNK_SIZE rows; 0 inserts the op without chunking). In
+#     compiled mode with impl eager the chunk size must be 0 (E1-off).
 #   E1_PROXY: toy (default; upstream toy proxy) or research (E1_RESEARCH_PROXY,
 #     the corrected B0 research proxy, verified by the caller).
 #   E1_SERVED_MODEL_NAME (default e1-pdd).
@@ -30,8 +36,17 @@ set -euo pipefail
 [[ $E1_PREFILL_CHUNK_SIZE =~ ^(0|[1-9][0-9]*)$ ]] || {
     echo "Invalid E1_PREFILL_CHUNK_SIZE: $E1_PREFILL_CHUNK_SIZE" >&2; exit 1; }
 EXEC_MODE=${E1_EXEC_MODE:-eager}
-[[ $EXEC_MODE == eager || $EXEC_MODE == mixed ]] || {
-    echo "Invalid E1_EXEC_MODE: $EXEC_MODE (eager|mixed)" >&2; exit 1; }
+[[ $EXEC_MODE == eager || $EXEC_MODE == mixed || $EXEC_MODE == compiled ]] || {
+    echo "Invalid E1_EXEC_MODE: $EXEC_MODE (eager|mixed|compiled)" >&2; exit 1; }
+IMPL=${E1_PREFILL_IMPL:-eager}
+[[ $IMPL == eager || $IMPL == op ]] || {
+    echo "Invalid E1_PREFILL_IMPL: $IMPL (eager|op)" >&2; exit 1; }
+if [[ $IMPL == op && $EXEC_MODE != compiled ]]; then
+    echo 'E1_PREFILL_IMPL=op requires E1_EXEC_MODE=compiled' >&2; exit 1
+fi
+if [[ $EXEC_MODE == compiled && $IMPL == eager && $E1_PREFILL_CHUNK_SIZE != 0 ]]; then
+    echo 'Compiled mode chunks only with E1_PREFILL_IMPL=op' >&2; exit 1
+fi
 PROXY=${E1_PROXY:-toy}
 [[ $PROXY == toy || $PROXY == research ]] || {
     echo "Invalid E1_PROXY: $PROXY (toy|research)" >&2; exit 1; }
@@ -68,6 +83,7 @@ launch_record() {  # launch_record ROLE ENFORCE_EAGER CHUNK UTIL
         "${E1_PROBE_STEPS:-0}" "${E1_PROBE_MODULES:-1}"
     printf '"gpu_memory_utilization":"%s","max_num_seqs":"%s","cache_root":"%s",' \
         "$4" "$MAX_NUM_SEQS" "${VLLM_CACHE_ROOT:-}"
+    if [[ $EXEC_MODE == compiled ]]; then printf '"prefill_impl":"%s",' "$IMPL"; fi
     printf '"cudagraph_metrics":"%s","logging_level":"%s"}\n' \
         "$CG_METRICS" "${VLLM_LOGGING_LEVEL:-}"
 }
@@ -98,8 +114,13 @@ esac
 : "${E1_GPU:?Set E1_GPU to one PBS-assigned CUDA device}"
 export CUDA_VISIBLE_DEVICES=$E1_GPU VLLM_NIXL_SIDE_CHANNEL_PORT=$side
 export VLLM_HYBRID_PREFILL_CHUNK_SIZE=$chunk
+if [[ $EXEC_MODE == compiled ]]; then
+    unset VLLM_HYBRID_PREFILL_IMPL
+    if [[ $role == prefill && $IMPL == op ]]; then export VLLM_HYBRID_PREFILL_IMPL=op; fi
+fi
 eager=(--enforce-eager)
 if [[ $EXEC_MODE == mixed && $role == decode ]]; then eager=(); fi
+if [[ $EXEC_MODE == compiled ]]; then eager=(); fi
 observe=()
 if [[ $CG_METRICS == 1 ]]; then observe=(--cudagraph-metrics); fi
 probe=()
@@ -110,6 +131,12 @@ if [[ -n ${E1_PROBE_DIR:-} ]]; then
     if [[ $EXEC_MODE == mixed ]]; then
         export E1_PROBE_STEPS=1
         if [[ $role == decode ]]; then export E1_PROBE_MODULES=0; fi
+    fi
+    # Both workers compiled: step records only, plus the custom op's own
+    # records on an op prefill worker (the op body runs outside the graph).
+    if [[ $EXEC_MODE == compiled ]]; then
+        export E1_PROBE_STEPS=1 E1_PROBE_MODULES=0
+        if [[ $role == prefill && $IMPL == op ]]; then export E1_PROBE_OP=1; fi
     fi
     probe=(--worker-extension-cls e1_worker_probe.E1Probe)
 fi

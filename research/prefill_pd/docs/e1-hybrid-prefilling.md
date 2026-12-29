@@ -1410,7 +1410,8 @@ against their recorded checksums. Both checkouts must be clean.
 in `e1-pilot.pbs`. The runner refuses a B0 checkout whose benchmark paths
 differ from it.
 
-Compiled E1 and a larger token budget are out of scope here.
+A larger token budget is out of scope here. Compiled E1 has its own section
+below and its own runbook; the mixed-mode correctness job is held.
 
 ## Deferred: larger prefill token budget
 
@@ -1438,3 +1439,233 @@ The official primary output length is 16.
 Use `$HOME/.venvs/prefill-workloads/bin/python` for clients and analysis, and
 the B0 `.venv/bin/python` for vLLM, only inside allocations. Do not hardcode
 physical GPU indices.
+
+## Compiled E1: opaque custom op (prepared, not run)
+
+**Status:** implemented and tested locally only. No GPU result exists for it. The
+eager prototype and the mixed-mode infrastructure above are unchanged and stay
+as the fallback; the mixed-mode correctness job is held.
+
+### Design
+
+`VLLM_HYBRID_PREFILL_IMPL=op` (default `eager`) selects the compiled prototype.
+On a producer-only worker every `LlamaMLP` then calls the custom op
+`vllm::llama_hybrid_prefill_mlp(x, layer_name)`, registered with
+`direct_register_custom_op` and a fake implementation returning
+`empty_like(x)`. torch.compile and Inductor see one opaque node per layer with
+no shape-dependent branch; the Python body runs at the real row count:
+
+- `hybrid_prefill_forward` splits n rows into ceil(n / C) contiguous chunks
+  whose sizes differ by at most one (largest ceil(n / ceil(n / C)) <= C), writes
+  each chunk's `_forward` output into one preallocated output, and calls
+  `_forward` directly when n <= C. For example, 4097 rows give 2049 + 2048
+  (the eager prototype gives 4096 + 1), and 8193 rows give 3 x 2731.
+- `_forward` is the unchanged MLP, so the op uses the module's own layers.
+  With compiled vLLM defaults (custom ops disabled), `SiluAndMul` inside an
+  opaque op runs vLLM's own `torch.compile`d native implementation
+  (`CustomOp.maybe_compile`, dynamic shapes), not unfused eager ops.
+- C is 0 (op inserted, no chunking: the E1-op control) or 1..4096
+  (`HYBRID_PREFILL_MAX_OP_CHUNK_SIZE`). The eager prototype keeps its fixed
+  chunks and its guard unchanged.
+- The op is on the prefill worker only. Consumers resolve `none`.
+- Both env vars are in `envs.environment_variables`, so `compile_factors()`
+  hashes them: each implementation and chunk size gets its own compile cache
+  key. Jobs still use a separate `VLLM_CACHE_ROOT` per arm; vLLM points
+  Inductor's cache inside it, which also holds the inner `SiluAndMul` compile.
+
+The guard (`VllmConfig.get_hybrid_prefill_mode`) rejects the op unless the model is
+native unquantized BF16 `LlamaForCausalLM` with silu MLPs and `mlp_bias=False`,
+TP = PP = DP = 1, no prefill or decode context parallelism, no weight
+offloading, and no model-class overrides, pooling, LoRA or speculative
+decoding. It also rejects C outside 0..4096 and unknown implementations. The
+eager prototype's checks and error message are unchanged; `mlp_bias` stays
+allowed there because the eager loop chunks the whole module.
+
+### Arms (compiled B0 stays the production reference)
+
+| Arm | Prefill worker | Decode worker | Isolates |
+| --- | --- | --- | --- |
+| b0 | compiled B0 checkout | compiled | production reference (unchanged) |
+| E1-off | compiled, no op (same model graph as B0) | compiled | checkout equivalence |
+| E1-op | compiled, op with C = 0 | compiled | cost of the op boundary |
+| E1-on | compiled, op with balanced C = 4096 | compiled | chunking (E1-on vs E1-op) |
+
+`serve-e1.sh` launches them with `E1_EXEC_MODE=compiled` and
+`E1_PREFILL_IMPL=eager|op`; eager and mixed launches are byte-identical to
+before. The pilot driver, plan and analyzer are not yet extended to these arms:
+that waits for the compiled correctness result.
+
+### CUDA-graph capture limit: 128, not 512
+
+The default capture limit is `min(max_num_seqs x decode_query_len x 2, 512)`
+(`vllm/config/vllm.py`, `_set_cudagraph_sizes`). With B0's `max_num_seqs=64`
+and no speculative decoding this is 128, so the default sizes are
+1, 2, 4, 8, 16, ..., 128 (19 sizes). The op never chunks inside a CUDA graph (128 < C), and
+prefill steps above 128 tokens run the compiled graph without CUDA graphs, as in
+B0. The compiled analyzer gates the resolved limit (exec record) at 128.
+Confirm from B0's startup logs (read-only, on the login node):
+
+```bash
+R=$HOME/fyp/results/b0-official-seed0-v2
+grep -ohE "max_cudagraph_capture_size['\"]?: ?[0-9]+" \
+    "$R"/runs/*/attempt-*/prefill.log "$R"/runs/*/attempt-*/decode.log | sort | uniq -c
+f=$(ls "$R"/runs/*/attempt-*/decode.log | head -1)
+grep -m1 -ohE "cudagraph_capture_sizes['\"]?: ?\[[0-9, ]*\]" "$f"
+tr '\r' '\n' < "$f" | grep "Capturing CUDA graphs" | grep -oE "[0-9]+/[0-9]+" | sort -u
+```
+
+Expect only the value 128 (one or more matches per log), the 19 sizes above,
+and `19/19` progress lines.
+
+### Probe and analyzer
+
+- Compiled workers record scheduler steps only (no module hooks).
+- `E1_PROBE_OP=1`, set only on an op prefill worker, wraps the op's Python body.
+  One `op_forward` record per model forward gives the rows, layers and observed
+  chunk sizes. Compiled graphs call the body as an opaque op, so Dynamo never
+  traces the wrappers. CUDA-graph replays skip it.
+- `compare_e1_compiled.py` imports `compare_e1_correctness.py` unchanged and
+  feeds it step-based batch shapes. It requires:
+    - every prefill step above 128 tokens to have exactly one op forward at the
+    step's token count, all layers, with ceil(n / C) balanced chunks;
+    - E1-off to have no op records;
+    - both workers compiled with CUDA graphs, the intended mode and limit 128;
+    - the research proxy's 2 s keep-alive.
+- Its numerical comparisons:
+    - total E1 (`on` vs `off-a`) and op boundary (`op` vs `off-a`), with the
+    frozen control-relative thresholds;
+    - chunking only (`on` vs `op`): inactive sets and prompts must be bitwise
+    equal. Inactive bitwise equality against E1-off is report-only, because
+    the op moves the MLP out of the Inductor graph.
+
+### Validation jobs (prepared)
+
+| Job | GPUs | Contents |
+| --- | --- | --- |
+| `validate-e1-op.pbs` | 1 | Standalone: shapes 64/128/16 and 4096/14336/4096. Eager bitwise equalities; observed balanced chunks; float64 accuracy with the frozen thresholds; Inductor-compiled structure and outputs; CUDA-graph capture and replay at 1, 8 and 128; memory against the balanced and fixed-chunk predictions. |
+| `validate-e1-compiled.pbs` | 2 | Full model: sessions off-a, op, on, off-b, ctrl, direct-off, direct-op, direct-on. Fresh servers, research proxy, per-arm compile caches. |
+| `e1-memory-budget.pbs` | 1 | Exploratory memory-only study of the eager prototype (below). |
+
+### Exploratory memory-only study (eager prototype)
+
+E1-off and E1-on prefill workers start with identical eager settings at token
+budgets 8192, 16384, 32768 and 65536. The job:
+
+- uses one GPU, fresh processes, alternating arm order and DEBUG logging;
+- stops each worker once healthy, serving no requests;
+- runs a pre-run check against the model's `config.json`, weight size,
+  `MAX_MODEL_LEN`, `max_num_seqs` and GPU memory, and skips budgets that
+  cannot fit;
+- records the outcome (healthy, OOM or timeout), vLLM's profiled activation
+  peak, non-KV memory, available KV memory, KV token capacity and the
+  nvidia-smi peak. Unlogged values are reported as unavailable.
+
+For Llama-3.1-8B on a 40 GB A100 at 0.90 utilization, the check admits all
+four budgets: 15 GiB of weights, an unchunked MLP peak of 5.25 GiB at 65536
+tokens, and 8 GiB of KV for one 65536-token request, against 36 GiB.
+
+This is one startup per cell. It shows whether chunking changes memory at
+larger budgets; it does not predict compiled performance, and the official
+8192-token configuration is unchanged.
+
+The study runs the eager prototype, whose chunks are fixed at 4096 rows, while
+compiled E1-on uses balanced chunks. vLLM's memory profile is one forward of
+exactly the budget's row count, and every budget here is a multiple of 4096,
+so fixed and balanced chunking split the profiled forward identically (for
+example, 16384 rows into four chunks of 4096). The profiled peaks therefore
+carry over to balanced chunking as far as chunk sizes go. They still do not
+carry over to compiled execution, where Inductor plans buffers differently and
+the op boundary changes what is live around the MLP. Compiled activation
+savings are measured independently by `validate-e1-op.pbs`, which compares
+compiled op-without-chunking against compiled op-with-chunking peaks and gates
+that chunking lowers the peak whenever n > C.
+
+### Gate categories and frozen thresholds
+
+`validate-e1-op.py` writes `failures_by_category`, keeping memory gates
+(`memory:*`) apart from numerical correctness gates (bitwise equalities, input
+preservation and accuracy) and from structure, recompile and CUDA-graph gates.
+A memory gate failing says nothing about numerical correctness, and the
+reverse. The accuracy thresholds are imported from `validate-e1-mlp.py`, frozen
+before any compiled GPU run and recorded in the report; they are not to be
+relaxed after GPU results are seen. Measured peaks are always written, whether
+their gates pass or fail.
+
+### Differences from the released PrefillOnly artifact
+
+From `eval/end_to_end/server.sh` in the artifact (lines in the investigation
+notes) and our frozen manifest (`configs/official-conditions.json`) and
+`b0.env`:
+
+| Setting | PrefillOnly (`prefill_csjf`) | Our B0 and E1 (primary) |
+| --- | --- | --- |
+| Serving architecture | two prefill-only replicas, session routing | PDD: one prefill and one decode worker, NIXL |
+| `max_num_seqs` | 1 (set) | 64 |
+| `max_num_batched_tokens` | `MAX_MODEL_LEN` (set): 17251 WL1, 60103 WL2 | 8192 |
+| `max_model_len` | 17251 / 60103 (set) | 65536 |
+| Chunked prefill | forced on by V1 (inferred), but never splits a prompt because the budget equals the context length | on (set); prompts above 8192 tokens are split |
+| Hybrid chunk | 4096 (`PREFILL_ONLY_CHUNK_SIZE`, set), applied during graph splitting | 4096, balanced, as an opaque op (compiled E1) |
+| Compilation | `-O 3` | compiled defaults, CUDA-graph capture limit 128 |
+| Scheduling | CSJF with fairness 500 | FCFS |
+| Baselines | all `--enforce-eager` | compiled B0 |
+
+So the artifact's hybrid prefilling replaces scheduler chunking (one whole
+prompt per forward, chunked only inside the MLP), while in our configuration
+the scheduler already caps a forward at 8192 tokens and E1 chunks within that.
+The 8192-token budget stays the primary configuration; the larger-budget
+memory study is supplementary and exploratory.
+
+### Local checks (not GPU results)
+
+- `tests/run_op_regression.py` (CPU): balanced bounds for many n and C; the op
+  bitwise equal to the reference (C = 0) and to the per-chunk concatenation;
+  one full-graph compile with the op as a single opaque node; guard accept and
+  reject cases; probe op records.
+- `tests/run_compiled_regression.py`: the compiled analyzer passes a clean
+  synthesized result and fails each injected fault with exactly the expected
+  gates.
+- `tests/run_memory_budget_regression.py`: the memory summary, OOM
+  classification, unavailable values and fail-closed missing runs.
+- `validate-e1-op.py --smoke`: the small shape on CPU with `aot_eager`.
+
+### Remaining risks
+
+- Inductor's handling of the op, its CUDA-graph behaviour and its memory are
+  untested on a GPU until `validate-e1-op.pbs` runs.
+- The inner `SiluAndMul` compile is separate from vLLM's model compile, at
+  first use (startup). It is compiled with `dynamic=True`, so balanced chunk
+  sizes should share one graph after the 0/1 specialization seen at the
+  size-1 CUDA-graph capture; Dynamo still evaluates its guards on each call.
+  Detection: `validate-e1-op.py` gates that new row counts after warm-up add
+  no Dynamo graphs; `validate-e1-compiled.pbs` sets `TORCH_LOGS=recompiles`
+  on every worker and the analyzer reports the per-worker count (report-only,
+  since startup may recompile legitimately). A recompile during a timed run
+  would not appear in vLLM's compile log lines, so the future compiled pilot
+  must keep `TORCH_LOGS=recompiles` and fail a run with any recompile after
+  its benchmark-start log offset.
+- The op boundary removes MLP fusion opportunities inside the model graph;
+  E1-op measures that cost.
+
+### Revised resource estimates (64 SU per GPU-hour)
+
+| Job | GPUs | Expected wall | SU expected | SU at walltime |
+| --- | --- | --- | --- | --- |
+| Standalone op validation | 1 | 0.3–0.5 h | 20–30 | 64 (1 h) |
+| Compiled full-model correctness | 2 | 1.9–2.2 h | 245–280 | 384 (3 h) |
+| Memory-only study | 1 | 0.5–0.7 h | 30–45 | 96 (1.5 h) |
+| Mixed-mode correctness (held) | 2 | about 1.3 h | about 170 | 320 |
+| Compiled pilot (not prepared): b0 + 3 compiled arms x 4 conditions | 2 | about 2.5–3 h | 320–384 | 384 per job |
+
+The compiled correctness estimate scales the mixed estimate (6 sessions, about
+1.3 h) to 8 sessions and adds prefill compilation: cold for the first session
+of each arm, cache loads after. The memory study runs eight sequential startups
+in one single-GPU allocation, about 3–4 minutes each including model load and
+teardown. Running both arms at once on two GPUs would halve the wall time at the
+same SU, but would compare different physical GPUs, so it stays on one.
+
+### Runbook order (compiled)
+
+1. `qsub scripts/validate-e1-op.pbs`. Stop if any gate fails.
+2. `qsub scripts/validate-e1-compiled.pbs`. Stop if it fails.
+3. Independently, at any time: `qsub scripts/e1-memory-budget.pbs`.
+4. Then extend the pilot to the compiled arms, for review before any timed run.

@@ -1,0 +1,66 @@
+#!/bin/bash
+#PBS -N e1-op-validation
+#PBS -l select=1:ngpus=1
+#PBS -l walltime=01:00:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Standalone validation of the E1 compiled-prefill custom op
+# (VLLM_HYBRID_PREFILL_IMPL=op, balanced chunks) on one PBS-assigned A100:
+# eager and Inductor-compiled numerics, CUDA-graph replay and memory. The
+# eager validator (validate-e1-mlp.pbs) is unchanged. torch.compile and
+# Inductor caches stay in the result directory.
+set -eo pipefail
+: "${PBS_JOBID:?Run only in a scheduled PBS allocation}"
+: "${CUDA_VISIBLE_DEVICES:?PBS must assign CUDA_VISIBLE_DEVICES}"
+assigned_devices=$CUDA_VISIBLE_DEVICES
+case "$assigned_devices" in
+  *,*) echo "Expected one PBS-assigned GPU" >&2; exit 1 ;;
+esac
+
+# shellcheck disable=SC1091
+source "$HOME/fyp/activate-build.sh"
+# shellcheck disable=SC1091
+source "$HOME/fyp/b0.env"
+set -u
+export CUDA_VISIBLE_DEVICES="$assigned_devices"
+export B0_REPO="$HOME/fyp/vllm-fyp"
+export E1_REPO="$HOME/fyp/vllm-e1"
+export E1_PY="$B0_REPO/.venv/bin/python"
+export PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 HF_HUB_OFFLINE=1
+export VLLM_HYBRID_PREFILL_CHUNK_SIZE=0 VLLM_BATCH_INVARIANT=0
+unset VLLM_HYBRID_PREFILL_IMPL
+validator="$E1_REPO/research/prefill_pd/scripts/validate-e1-op.py"
+result_dir="$HOME/fyp/e1-validation/op-$PBS_JOBID"
+mkdir -p "$(dirname "$result_dir")"
+mkdir "$result_dir"
+export VLLM_CACHE_ROOT="$result_dir/vllm-cache"
+export TORCHINDUCTOR_CACHE_DIR="$result_dir/inductor-cache"
+export TRITON_CACHE_DIR="$result_dir/triton-cache"
+
+git -C "$E1_REPO" rev-parse HEAD > "$result_dir/commit.txt"
+git -C "$E1_REPO" status --short > "$result_dir/status.txt"
+git -C "$B0_REPO" rev-parse HEAD > "$result_dir/b0-commit.txt"
+git -C "$B0_REPO" status --short > "$result_dir/b0-status.txt"
+PIN=b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0
+test -s "$E1_REPO/e1-artifacts.paths"
+git -C "$E1_REPO" diff --quiet "$PIN" -- csrc cmake rust requirements \
+  CMakeLists.txt setup.py pyproject.toml
+changed=$(git -C "$E1_REPO" diff --name-only "$PIN" -- vllm)
+allowed=$'vllm/config/vllm.py\nvllm/envs.py\nvllm/model_executor/models/llama.py'
+[[ "$changed" == "$allowed" ]] || { echo "Unexpected E1 vllm changes" >&2; exit 1; }
+[[ -z $(git -C "$E1_REPO" status --porcelain --untracked-files=no -- vllm) ]] || {
+    echo "Uncommitted changes under vllm/" >&2; exit 1; }
+
+cp "$validator" "$E1_REPO/research/prefill_pd/scripts/validate-e1-mlp.py" \
+  "$E1_REPO/research/prefill_pd/scripts/validate-e1-op.pbs" \
+  "$E1_REPO/e1-artifacts.paths" "$result_dir/"
+nvidia-smi -q > "$result_dir/gpu-info.txt"
+
+# Neutral cwd; E1 first on a process-local PYTHONPATH, as validate-e1-mlp.pbs.
+cd "$result_dir"
+PYTHONPATH="$E1_REPO" "$E1_PY" "$validator" --output "$result_dir/result.json"
+echo "Op validation completed: $result_dir"

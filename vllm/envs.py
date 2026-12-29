@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     VLLM_HYBRID_PREFILL_CHUNK_SIZE: int = 0
+    VLLM_HYBRID_PREFILL_IMPL: str = "eager"
     VLLM_HOST_IP: str = ""
     VLLM_PORT: int | None = None
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
@@ -623,6 +624,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HYBRID_PREFILL_CHUNK_SIZE": lambda: int(
         os.getenv("VLLM_HYBRID_PREFILL_CHUNK_SIZE", "0")
     ),
+    # E1 implementation: eager (the Python chunk loop above) or op (each
+    # LlamaMLP as one opaque custom op with balanced chunks of at most 4096
+    # rows; compiled execution allowed; chunk size 0 inserts the op unchunked).
+    "VLLM_HYBRID_PREFILL_IMPL": lambda: os.getenv(
+        "VLLM_HYBRID_PREFILL_IMPL", "eager"
+    ).lower(),
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]

@@ -24,6 +24,7 @@
 # limitations under the License.
 """Inference-only LLaMA model compatible with HuggingFace weights."""
 
+import weakref
 from collections.abc import Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -55,6 +56,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionType
 
 from .adapters import as_embedding_model, as_seq_cls_model
@@ -78,6 +80,42 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
+# E1 compiled-prefill prototype: LlamaMLPs that run as the opaque custom op
+# below, by layer prefix, so the op body can call the module's own layers.
+_HYBRID_PREFILL_MLPS: "weakref.WeakValueDictionary[str, LlamaMLP]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def hybrid_prefill_chunk_bounds(rows: int, max_chunk: int) -> list[tuple[int, int]]:
+    """Split rows into ceil(rows / max_chunk) chunks differing by at most one."""
+    if max_chunk <= 0 or rows <= max_chunk:
+        return [(0, rows)]
+    count = -(-rows // max_chunk)
+    base, extra = divmod(rows, count)
+    bounds, start = [], 0
+    for i in range(count):
+        end = start + base + (i < extra)
+        bounds.append((start, end))
+        start = end
+    return bounds
+
+
+def _llama_hybrid_prefill_mlp(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return _HYBRID_PREFILL_MLPS[layer_name].hybrid_prefill_forward(x)
+
+
+def _llama_hybrid_prefill_mlp_fake(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+    # A new contiguous tensor, as the real op returns; x is never written.
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op(
+    op_name="llama_hybrid_prefill_mlp",
+    op_func=_llama_hybrid_prefill_mlp,
+    fake_impl=_llama_hybrid_prefill_mlp_fake,
+)
+
 
 class LlamaMLP(nn.Module):
     def __init__(
@@ -91,9 +129,14 @@ class LlamaMLP(nn.Module):
         reduce_results: bool = True,
         disable_tp: bool = False,
         hybrid_prefill_chunk_size: int = 0,
+        hybrid_prefill_impl: str = "eager",
     ) -> None:
         super().__init__()
         self.hybrid_prefill_chunk_size = hybrid_prefill_chunk_size
+        self.hybrid_prefill_op = hybrid_prefill_impl == "op"
+        if self.hybrid_prefill_op:
+            self.hybrid_prefill_layer_name = prefix
+            _HYBRID_PREFILL_MLPS[prefix] = self
         self.gate_up_proj = MergedColumnParallelLinear(
             input_size=hidden_size,
             output_sizes=[intermediate_size] * 2,
@@ -118,6 +161,10 @@ class LlamaMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        if self.hybrid_prefill_op:
+            return torch.ops.vllm.llama_hybrid_prefill_mlp(
+                x, self.hybrid_prefill_layer_name
+            )
         chunk_size = self.hybrid_prefill_chunk_size
         if chunk_size > 0 and x.shape[0] > chunk_size:
             output = torch.empty_like(x)
@@ -127,6 +174,16 @@ class LlamaMLP(nn.Module):
                 )
             return output
         return self._forward(x)
+
+    def hybrid_prefill_forward(self, x):
+        """Body of the opaque op: balanced chunks of at most the chunk size."""
+        bounds = hybrid_prefill_chunk_bounds(x.shape[0], self.hybrid_prefill_chunk_size)
+        if len(bounds) == 1:
+            return self._forward(x)
+        output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        for start, end in bounds:
+            output[start:end] = self._forward(x[start:end])
+        return output
 
     def _forward(self, x):
         x, _ = self.gate_up_proj(x)
@@ -310,6 +367,9 @@ class LlamaDecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
         )
+        hybrid_prefill_impl, hybrid_prefill_chunk_size = (
+            vllm_config.get_hybrid_prefill_mode()
+        )
         self.mlp = LlamaMLP(
             hidden_size=self.hidden_size,
             intermediate_size=config.intermediate_size,
@@ -317,7 +377,8 @@ class LlamaDecoderLayer(nn.Module):
             quant_config=quant_config,
             bias=getattr(config, "mlp_bias", False),
             prefix=f"{prefix}.mlp",
-            hybrid_prefill_chunk_size=vllm_config.get_hybrid_prefill_chunk_size(),
+            hybrid_prefill_chunk_size=hybrid_prefill_chunk_size,
+            hybrid_prefill_impl=hybrid_prefill_impl,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
