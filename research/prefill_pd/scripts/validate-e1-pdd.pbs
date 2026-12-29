@@ -12,6 +12,17 @@
 # Sessions (each with fresh servers): off-a, on, off-b, ctrl (PDD) and
 # direct-off, direct-on (prefill worker only, prompt logprobs). The probe is
 # enabled for correctness only; timings here are indicative, not benchmarks.
+#
+# E1_EXEC_MODE=eager (default) is the original setup (job 26444094.pbs101):
+# both workers --enforce-eager. E1_EXEC_MODE=mixed runs an eager prefill
+# worker and a decode worker with vLLM's default torch.compile and CUDA
+# graphs; the decode probe then records scheduler steps instead of module
+# hooks, and compile artifacts stay in the result directory. Mixed mode also
+# uses the corrected B0 research proxy (2 s keep-alive expiry, checksum
+# verified against the B0 manifest), as the pilot does, and --cudagraph-metrics
+# (report-only CUDA-graph runtime modes). Allow for decode compilation in each
+# PDD session, for example:
+#   qsub -l walltime=02:30:00 -v E1_EXEC_MODE=mixed,E1_JOB_BUDGET_SECONDS=8700 ...
 set -eo pipefail
 : "${PBS_JOBID:?Run only in a scheduled PBS allocation}"
 : "${CUDA_VISIBLE_DEVICES:?PBS must assign CUDA_VISIBLE_DEVICES}"
@@ -36,6 +47,10 @@ export E1_PIN=b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0
 export PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 HF_HUB_OFFLINE=1
 WORKLOAD_PYTHON=${WORKLOAD_PYTHON:-$HOME/.venvs/prefill-workloads/bin/python}
 CHUNK=${E1_CHUNK_SIZE:-4096}
+EXEC_MODE=${E1_EXEC_MODE:-eager}
+[[ $EXEC_MODE == eager || $EXEC_MODE == mixed ]] || {
+    echo "E1_EXEC_MODE must be eager or mixed" >&2; exit 1; }
+export E1_EXEC_MODE=$EXEC_MODE
 OUTPUT_LEN=${E1_OUTPUT_LEN:-32}
 LONG_OUTPUT_LEN=${E1_LONG_OUTPUT_LEN:-128}
 DIRECT_UTIL=${E1_DIRECT_GPU_MEMORY_UTILIZATION:-0.70}
@@ -60,6 +75,13 @@ result_dir="$HOME/fyp/e1-pdd-validation/$PBS_JOBID"
 mkdir -p "$(dirname "$result_dir")"
 mkdir "$result_dir"
 manifest="$result_dir/prompts.json"
+if [[ $EXEC_MODE == mixed ]]; then
+    # Keep the compiled decoder's torch.compile cache out of ~/.cache/vllm.
+    export VLLM_CACHE_ROOT="$result_dir/vllm-cache"
+    export E1_PROXY=research E1_CUDAGRAPH_METRICS=1
+    export E1_RESEARCH_PROXY="$B0_REPO/research/prefill_pd/proxy/research_proxy.py"
+fi
+PROXY_KIND=${E1_PROXY:-toy}
 
 git -C "$E1_REPO" rev-parse HEAD > "$result_dir/commit.txt"
 git -C "$E1_REPO" status --short > "$result_dir/status.txt"
@@ -75,14 +97,35 @@ allowed=$'vllm/config/vllm.py\nvllm/envs.py\nvllm/model_executor/models/llama.py
 WL_DIR="$B0_REPO/research/prefill_pd/workloads"
 (cd "$WL_DIR" && sha256sum -c "$ROOT/workloads/dataset_checksums.sha256") \
   > "$result_dir/dataset-checksums.txt"
+if [[ $PROXY_KIND == research ]]; then
+    "$WORKLOAD_PYTHON" -I - "$B0_REPO/research/prefill_pd/configs/official-conditions.json" \
+        "$E1_RESEARCH_PROXY" > "$result_dir/research-proxy.txt" <<'PY'
+import hashlib
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1]))
+want = manifest["code_sha256"]["proxy/research_proxy.py"]
+got = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
+if got != want:
+    raise SystemExit(f"research proxy {got} differs from the B0 manifest {want}")
+if manifest["b0_config"]["proxy_keepalive_expiry_s"] != 2.0:
+    raise SystemExit("B0 manifest keep-alive expiry is not 2.0 s")
+print(f"research_proxy.py sha256 {got} matches the B0 manifest; keep-alive 2.0 s")
+PY
+    cp "$E1_RESEARCH_PROXY" "$result_dir/"
+fi
 cp "$SERVE" "$CLIENT" "$ANALYZER" "$ROOT/scripts/e1_worker_probe.py" \
   "$ROOT/scripts/validate-e1-pdd.pbs" "$result_dir/"
 for name in MODEL DTYPE MAX_MODEL_LEN MAX_BATCHED_TOKENS MAX_NUM_SEQS \
     GPU_MEMORY_UTILIZATION UCX_TLS UCX_NET_DEVICES CHUNK OUTPUT_LEN \
     LONG_OUTPUT_LEN DIRECT_UTIL PREFILL_PORT DECODE_PORT PROXY_PORT \
-    assigned_devices; do
+    EXEC_MODE assigned_devices; do
     printf '%s=%q\n' "$name" "${!name}"
 done > "$result_dir/config.env"
+if [[ $EXEC_MODE == mixed ]]; then
+    printf 'PROXY_KIND=%q\n' "$PROXY_KIND" >> "$result_dir/config.env"
+fi
 nvidia-smi -q > "$result_dir/gpu-info.txt"
 nvidia-smi topo -m > "$result_dir/gpu-topology.txt"
 
@@ -218,10 +261,12 @@ run_session() {
     fi
     printf '{"kind":"%s","prefill_chunk_size":%d,"plan":"%s","prefill_gpu":"%s",%s' \
         "$kind" "$chunk" "$plan" "${gpus[0]}" '"decode_gpu":"'"${gpus[1]}"'",' > "$d/meta.json"
-    printf '"config":{"model":"%s","dtype":"%s","max_model_len":%d,%s%d,%s%d,%s"%s","probe":true}}\n' \
+    local mode_field=""
+    [[ $EXEC_MODE == eager ]] || mode_field=',"exec_mode":"'"$EXEC_MODE"'","proxy":"'"$PROXY_KIND"'","cudagraph_metrics":true'
+    printf '"config":{"model":"%s","dtype":"%s","max_model_len":%d,%s%d,%s%d,%s"%s","probe":true%s}}\n' \
         "$MODEL" "$DTYPE" "$MAX_MODEL_LEN" '"max_num_batched_tokens":' \
         "$MAX_BATCHED_TOKENS" '"max_num_seqs":' "$MAX_NUM_SEQS" \
-        '"gpu_memory_utilization":' "$util" >> "$d/meta.json"
+        '"gpu_memory_utilization":' "$util" "$mode_field" >> "$d/meta.json"
     left=$((JOB_BUDGET - SECONDS - 120))
     (( left > 0 )) || { echo "No walltime left for $name" >&2; return 1; }
     timeout "$left" "$WORKLOAD_PYTHON" -I "$CLIENT" run --manifest "$manifest" --plan "$plan" \

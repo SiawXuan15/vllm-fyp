@@ -1,0 +1,98 @@
+{
+  "plan": "e1-diagnostic-v1",
+  "kind": "diagnostic",
+  "seed": 2,
+  "repetition_label": "diagnostic",
+  "manifest_campaign": "b0-official-seed0-v2",
+  "manifest_sha256": "e43e40ce92b0f7cb8d0fcf3739f4473296b4e5649035d82e51b1cfb0c3fccd04",
+  "chunk_size": 4096,
+  "max_num_batched_tokens": 8192,
+  "arms": {
+    "b0": {
+      "launcher": "serve-b0",
+      "exec_mode": "compiled",
+      "chunk": 0,
+      "probe": false
+    },
+    "e1-off": {
+      "launcher": "serve-e1",
+      "exec_mode": "mixed",
+      "chunk": 0,
+      "probe": false
+    },
+    "e1-on": {
+      "launcher": "serve-e1",
+      "exec_mode": "mixed",
+      "chunk": 4096,
+      "probe": false
+    },
+    "e1-on-probe": {
+      "launcher": "serve-e1",
+      "exec_mode": "mixed",
+      "chunk": 4096,
+      "probe": true
+    }
+  },
+  "runs": [
+    {
+      "type": "memory",
+      "arm": "e1-on",
+      "condition": null,
+      "position": 1
+    },
+    {
+      "type": "memory",
+      "arm": "b0",
+      "condition": null,
+      "position": 2
+    },
+    {
+      "type": "memory",
+      "arm": "e1-off",
+      "condition": null,
+      "position": 3
+    },
+    {
+      "type": "memory",
+      "arm": "b0",
+      "condition": null,
+      "position": 4
+    },
+    {
+      "type": "memory",
+      "arm": "e1-off",
+      "condition": null,
+      "position": 5
+    },
+    {
+      "type": "memory",
+      "arm": "e1-on",
+      "condition": null,
+      "position": 6
+    },
+    {
+      "type": "activation",
+      "arm": "e1-on-probe",
+      "condition": "wl1-x2",
+      "position": 7
+    },
+    {
+      "type": "activation",
+      "arm": "e1-on-probe",
+      "condition": "wl1-x4",
+      "position": 8
+    },
+    {
+      "type": "activation",
+      "arm": "e1-on-probe",
+      "condition": "wl2-x2",
+      "position": 9
+    },
+    {
+      "type": "activation",
+      "arm": "e1-on-probe",
+      "condition": "wl1-x1",
+      "position": 10
+    }
+  ]
+}

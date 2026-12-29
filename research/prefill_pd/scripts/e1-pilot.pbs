@@ -1,0 +1,82 @@
+#!/bin/bash
+#PBS -N e1-pilot
+#PBS -l select=1:ngpus=2
+#PBS -l walltime=03:00:00
+#PBS -q normal
+#PBS -P personal-siaw0013
+#PBS -j oe
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# E1 mixed-mode pilot (12 timed runs: compiled B0 anchor, E1-off and E1-on
+# with eager prefill and compiled decode) or diagnostic (prefill startup
+# memory profiles and probe-instrumented E1 activation runs) on one two-GPU
+# allocation. See docs/e1-hybrid-prefilling.md.
+#
+#   qsub [-l walltime=02:00:00 for diagnostic] -v E1_PLAN=pilot,EXPECTED_E1_COMMIT=<40-hex>,EXPECTED_B0_COMMIT=<40-hex> \
+#       $HOME/fyp/vllm-e1/research/prefill_pd/scripts/e1-pilot.pbs
+#
+# E1_PLAN is pilot (configs/e1-pilot-plan.json) or diagnostic
+# (configs/e1-diagnostic-plan.json). Results go to
+# $E1_RESULTS_ROOT/<plan id>, never inside the official B0 campaign.
+# Resubmitting retries only runs without a valid attempt. B0_CAMPAIGN_COMMIT
+# (default: the official B0 v2 campaign commit) is recorded with every run;
+# the runner refuses a B0 checkout whose benchmark paths differ from it.
+
+set -euo pipefail
+
+: "${E1_PLAN:?qsub -v E1_PLAN=pilot|diagnostic,...}"
+: "${EXPECTED_E1_COMMIT:?}" "${EXPECTED_B0_COMMIT:?}"
+case "$E1_PLAN" in
+    pilot) plan_file=e1-pilot-plan.json ;;
+    diagnostic) plan_file=e1-diagnostic-plan.json ;;
+    *) echo "E1_PLAN must be pilot or diagnostic" >&2; exit 1 ;;
+esac
+
+ASSIGNED_GPUS="${CUDA_VISIBLE_DEVICES:?PBS did not set CUDA_VISIBLE_DEVICES}"
+
+export B0_REPO="${B0_REPO:-$HOME/fyp/vllm-fyp}"
+export E1_REPO="${E1_REPO:-$HOME/fyp/vllm-e1}"
+SITE_SETUP="${SITE_SETUP:-$HOME/fyp/activate-build.sh}"
+B0_ENV="${B0_ENV:-$HOME/fyp/b0.env}"
+OFFICIAL_ENV="${OFFICIAL_ENV:-$HOME/fyp/official.env}"
+E1_RESULTS_ROOT="${E1_RESULTS_ROOT:-$HOME/fyp/results/e1-pilot}"
+
+set +u
+# shellcheck source=/dev/null
+source "$SITE_SETUP"
+set -u
+# shellcheck source=/dev/null
+source "$B0_ENV"
+# shellcheck source=/dev/null
+source "$OFFICIAL_ENV"
+export E1_PY="$B0_REPO/.venv/bin/python"
+export E1_PIN=b2e178eaa94bcdd5f0f5e88dec7eb65df1587cc0
+export PLAN="$E1_REPO/research/prefill_pd/configs/$plan_file"
+export B0_CAMPAIGN_COMMIT="${B0_CAMPAIGN_COMMIT:-1201303fc3ec7555662580edae42a56e6cdbb36f}"
+export EXPECTED_E1_COMMIT EXPECTED_B0_COMMIT
+export PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 HF_HUB_OFFLINE=1
+unset E1_PROBE_DIR E1_GPU_MEMORY_UTILIZATION E1_CUDAGRAPH_METRICS
+
+IFS=, read -r -a assigned <<< "$ASSIGNED_GPUS"
+if (( ${#assigned[@]} != 2 )); then
+    echo "Expected 2 PBS-assigned GPUs, got: $ASSIGNED_GPUS" >&2
+    exit 1
+fi
+uuids=()
+for id in "${assigned[@]}"; do
+    if [[ $id == GPU-* ]]; then
+        uuids+=("$id")
+    else
+        uuids+=("$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "$id")")
+    fi
+done
+export PREFILL_GPU="${uuids[0]}" DECODE_GPU="${uuids[1]}"
+
+plan_id=$("$WORKLOAD_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan"])' "$PLAN")
+echo "Job ${PBS_JOBID} on $(hostname); CUDA_VISIBLE_DEVICES=$ASSIGNED_GPUS"
+echo "plan=$plan_id e1=$EXPECTED_E1_COMMIT b0=$EXPECTED_B0_COMMIT b0_campaign=$B0_CAMPAIGN_COMMIT"
+echo "prefill=$PREFILL_GPU decode=$DECODE_GPU"
+mkdir -p "$E1_RESULTS_ROOT"
+cd "$E1_REPO"
+exec bash research/prefill_pd/scripts/run-e1-pilot.sh "$E1_RESULTS_ROOT/$plan_id"

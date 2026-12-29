@@ -609,7 +609,14 @@ On the MacBook, with the local B0 venv's CPU PyTorch 2.14 and
   B0/E1 FA3 failure is a limitation; E1-only or differing FA3 failures,
   any required-extension failure and any foreign origin are failures.
 
-## Full-model PDD correctness validation (prepared, not yet run)
+## Full-model PDD correctness validation (eager; job 26444094.pbs101 passed)
+
+**Result.** NSCC job `26444094.pbs101` ran this validation in the original
+eager-only configuration (both workers `--enforce-eager`, the default
+`E1_EXEC_MODE=eager`). The analyzer status was `passed`, with all 41 gates
+passing. The setup below is kept unchanged so the result stays reproducible;
+the mixed execution mode is a separate, opt-in setting (see "Mixed execution
+mode" below) and needs its own validation.
 
 This stage checks Llama-3.1-8B end-to-end through the NIXL connector on two
 A100s with E1 off and on. It is a correctness experiment. The memory, KV
@@ -632,7 +639,11 @@ including E1-off, runs eager with an identical configuration.
 | `analysis/compare_e1_correctness.py` | Prespecified gates; writes `analysis.json` |
 | `scripts/validate-e1-pdd.pbs` | Two-GPU job; runs all sessions, then the analyzer |
 | `configs/e1-pdd.env.example` | Optional overrides, copied to `$HOME/fyp/e1-pdd.env` |
-| `tests/run_pdd_regression.py`, `tests/mock_vllm_server.py`, `tests/run_probe_regression.py` | Local regression tests (see below) |
+| `tests/run_pdd_regression.py`, `tests/mock_vllm_server.py`, `tests/run_probe_regression.py`, `tests/run_probe_steps_regression.py` | Local regression tests (see below) |
+| `scripts/e1_plan.py`, `configs/e1-pilot-plan.json`, `configs/e1-diagnostic-plan.json` | Frozen pilot and diagnostic run plans; walltime estimate from B0 timestamps |
+| `scripts/run-e1-pilot.sh`, `scripts/e1-pilot.pbs` | Pilot and diagnostic runner (B0's per-run procedure) and its two-GPU job |
+| `analysis/analyze_e1_pilot.py` | Pilot/diagnostic validation and descriptive paired summary |
+| `tests/run_e1_pilot_regression.py` | Runner and analyzer against B0's CPU stub servers |
 
 ### Launcher
 
@@ -1019,10 +1030,15 @@ These are kept in `research/prefill_pd/tests/`, as plain scripts rather than
 pytest, and are not part of the upstream `tests/` tree:
 
 ```bash
-# Client and analyzer against a format-only mock server (standard library only):
+# Client and analyzer against a format-only mock server (needs regex, as in the workload env);
+# --exec-mode eager|mixed|both (default both):
 python -I research/prefill_pd/tests/run_pdd_regression.py
 # Probe with the real E1 LlamaMLP on CPU (needs a vLLM-importable environment):
 TORCHDYNAMO_DISABLE=1 PYTHONPATH="$PWD" python research/prefill_pd/tests/run_probe_regression.py
+# Probe step recorder (needs torch only):
+python research/prefill_pd/tests/run_probe_steps_regression.py
+# Pilot/diagnostic runner and analyzer against B0's CPU stub servers:
+python research/prefill_pd/tests/run_e1_pilot_regression.py --b0-repo B0_CHECKOUT --workdir NEW_DIR
 ```
 
 `run_pdd_regression.py` does the following:
@@ -1031,8 +1047,12 @@ TORCHDYNAMO_DISABLE=1 PYTHONPATH="$PWD" python research/prefill_pd/tests/run_pro
 - synthesizes probe records inside the recorded set windows;
 - requires the clean result to pass, with the control-perturbation report
   present and the transfer-volume gate actually applied;
-- requires each of 42 injected faults to produce exactly the expected failed
-  gates and status.
+- requires each of 42 injected faults (eager) or 54 (mixed: 39 of the eager
+  faults plus 15 mixed-only ones) to produce exactly the expected failed gates
+  and status. The mixed-only faults cover an eager or non-graph decoder, a
+  compiled prefill, wrong chunk sizes, unmatched decode steps, active decode
+  module hooks, missing step or exec records, the toy proxy, a 5 s keep-alive,
+  a decoder log without compilation and a prefill log with graph capture.
 
 The faults include:
 
@@ -1089,9 +1109,313 @@ session's state; `analysis.json` gives the overall status (`passed`, `failed`
 or `incomplete`), the failed gates, each gate's detail, and the report-only
 data.
 
-## After PDD correctness: performance comparison
+## Mixed execution mode (eager prefill, compiled decode)
 
-Only after the correctness gates pass, compare these matched eager
+`E1_EXEC_MODE=mixed` is opt-in. With the default, `eager`, the launcher passes
+the prefill, decode and proxy processes exactly the arguments and environment
+of the configuration validated in job 26444094.pbs101 (checked byte for byte
+against the original launcher). The validation job additionally records
+`EXEC_MODE=eager` in `config.env`.
+
+| Worker | Eager mode (default) | Mixed mode |
+| --- | --- | --- |
+| Prefill (producer) | `--enforce-eager` | `--enforce-eager` |
+| Decode (consumer) | `--enforce-eager` | vLLM default: torch.compile and CUDA graphs, as in compiled B0 |
+
+Why this needs no core vLLM change:
+
+- E1's eager requirement is its own guard in `vllm/config/vllm.py:2347-2349`.
+- The guard returns chunk size 0 for a KV consumer before it checks eager
+  execution. The decode worker therefore never chunks, and its compiled graph
+  never sees E1's shape-dependent Python branch (`llama.py:122-124`).
+
+### Probe changes
+
+The probe has to stay valid with a compiled decoder:
+
+- Compiled code and CUDA-graph replay bypass module forward hooks, so decode
+  module records would be missing or wrong, and Dynamo could try to trace the
+  hooks. In mixed mode the decode probe registers no module hooks
+  (`E1_PROBE_MODULES=0`).
+- With `E1_PROBE_STEPS=1`, both workers record each `Worker.execute_model`
+  call as a step record (scheduled tokens and requests). Each worker also
+  writes one exec record with `enforce_eager`, the compilation mode, the
+  CUDA-graph mode and the resolved E1 chunk size.
+
+Why the step recorder cannot affect compilation or CUDA graphs:
+
+- It wraps the Python method `Worker.execute_model`, which is outside every
+  compiled region. vLLM compiles only the model's `forward`
+  (`@support_torch_compile`); the worker method dispatches to the model runner,
+  which runs the compiled graph or replays a CUDA graph.
+- The wrapper calls the original, still decorated with `@torch.inference_mode()`
+  and `@with_gpu_sync_check`, and returns its output unchanged.
+- It reads two CPU-side fields of `scheduler_output` and writes a line to a
+  file. It touches no tensors and issues no CUDA calls, so it cannot cause a
+  graph break, a recompilation, a device synchronization or a change to graph
+  capture or replay.
+- The exec record is written on the first real scheduler step. By then
+  `VllmConfig` has been resolved (`enforce_eager` → compilation mode `NONE` and
+  CUDA-graph mode `NONE`), and E1's guard has resolved the chunk size. The gate
+  therefore checks the configuration the worker actually used, not the
+  requested flags.
+
+### Execution evidence from the server logs
+
+The exec record shows what was configured. The logs show what happened. The
+analyzers check both:
+
+| Evidence (this vLLM pin, INFO level) | Meaning |
+| --- | --- |
+| `Dynamo bytecode transform time`, `Compiling a graph for compile range … takes` | torch.compile ran (cold compile cache) |
+| `Directly load the compiled graph(s) … from the cache`, `Directly load AOT compilation` | compiled artifacts loaded (warm compile cache) |
+| `Graph capturing finished in … secs` | CUDA graphs captured |
+| `--cudagraph-metrics` tables (`Runtime Mode` FULL, PIECEWISE or NONE, with counts) | CUDA-graph runtime mode of every scheduled batch: replay versus eager fallback |
+
+- A compiled worker must show compilation or a cache load, and graph capture,
+  during startup. The eager prefill worker must show neither.
+- `--cudagraph-metrics` is enabled only in untimed runs (mixed correctness
+  validation and the diagnostic activation runs). Its tables appear at vLLM's
+  stats-logging interval, so they are report-only.
+- In timed pilot runs, any compile or capture line between
+  `log-offsets-at-benchmark-start.json` and `log-offsets-at-shutdown.json` is
+  flagged `compilation_during_benchmark:<role>`. Such a run stays valid but is
+  listed in the report for review.
+
+### Analyzer gates in mixed mode
+
+- **`exec_mode` gate per session:**
+    - prefill: eager, with chunk 0 or 4096 as configured, and no compile or
+    capture lines in its log;
+    - decode: compiled, with CUDA graphs and chunk 0, and its log shows
+    compilation or a cache load, and graph capture.
+- **`research_proxy` gate per PDD session:** the proxy's `PD_PROXY_CONFIG` line
+  shows `keepalive_expiry_s` 2.0.
+- **Decode batch shapes** come from step records. Module records from a
+  compiled decode worker fail the activation gate.
+- **Report-only data:**
+    - whether prefill step records agree with its module records;
+    - compile-cache state (cold or warm);
+    - CUDA-graph runtime modes.
+
+The eager gates (41) are unchanged. A clean mixed run has 51 gates: 41, plus
+6 `exec_mode` gates, plus 4 `research_proxy` gates.
+
+## Mixed-mode correctness validation (prepared, not run)
+
+This must pass before any timed E1 run. It is the same 26444094 procedure,
+prompts and acceptance criteria, with three differences:
+
+- the decode worker runs compiled;
+- the proxy is the corrected B0 research proxy, with 2 s keep-alive expiry,
+  the same as in the pilot. Its sha256 must match the B0 manifest
+  (`research-proxy.txt`; a copy is kept in the result directory);
+- both workers run with `--cudagraph-metrics`.
+
+A separate compile cache (`VLLM_CACHE_ROOT=<result dir>/vllm-cache`) leaves the
+shared cache untouched.
+
+```bash
+cd "$HOME/fyp/vllm-e1"
+qsub -l walltime=02:30:00 -v E1_EXEC_MODE=mixed,E1_JOB_BUDGET_SECONDS=8700 \
+    research/prefill_pd/scripts/validate-e1-pdd.pbs     # only after approval
+```
+
+Passing requires all 51 gates. A decode `exec_mode` failure means the consumer
+did not run compiled, so the configuration under test is not the one intended.
+That failure is not a numerical correctness result.
+
+## Diagnostic: chunking frequency and memory (separate from timed runs)
+
+Probes and DEBUG logging never run in timed runs. The diagnostic plan
+(`configs/e1-diagnostic-plan.json`) runs separately.
+
+**Six memory sessions:** b0, e1-off and e1-on, two each, in balanced order.
+
+- Prefill server only, started with `VLLM_LOGGING_LEVEL=DEBUG`.
+- Records vLLM's profiling line (torch peak memory increase, i.e. the
+  activation peak during profiling) and "Available KV cache memory", plus GPU
+  KV tokens, model-loading memory and the CUDA-graph pool.
+- This checks the startup KV capacity directly instead of relying on the
+  prediction.
+- A missing profiling line invalidates the session. It is never read as zero.
+
+**Four activation runs:** `e1-on-probe` at wl1-x1, wl1-x2, wl1-x4 and wl2-x2.
+
+- The frozen trace, with the probe on the prefill worker only and
+  `--cudagraph-metrics` on both workers.
+- Inside the benchmark window it reports chunking frequency in two ways:
+    - **by forward-pass count:** forwards, chunked forwards, their fraction;
+    - **by tokens:** tokens in all forwards, tokens in chunked forwards, their
+    fraction.
+- It also reports:
+    - the distribution of prefill batch sizes, as rows per forward (P50, P95,
+    maximum), and row-count bands;
+    - chunks per chunked forward;
+    - the remainder sizes: E1 splits n rows into ⌈n/4096⌉ chunks, and the last
+    holds n − 4096·(⌈n/4096⌉ − 1) rows. They are given as a distribution and
+    as bands: 1–512, 513–2048, 2049–4095, and 4096 for exact multiples;
+    - forwards in the 4097–4527-row band, where chunking raises the per-layer MLP
+    peak instead of lowering it (C·3I/(3I−H) ≈ 4527 for C = 4096);
+    - the decoder's CUDA-graph replay fraction under real WL1 and WL2 traffic.
+
+Their timings are not used for performance.
+
+## Pilot (prepared, not run)
+
+The pilot is descriptive. It checks the setup, cost and feasibility, not E1's
+effect. Its results go to `$HOME/fyp/results/e1-pilot/<plan id>/`, never inside
+the official B0 campaign. The driver refuses an output root inside
+`CAMPAIGN_ROOT`, or one whose name doesn't match the plan.
+
+| Arm | Checkout and launcher | Prefill | Decode | E1 chunk |
+| --- | --- | --- | --- | --- |
+| `b0` | B0 checkout, `serve-b0.sh` (compiled anchor) | compiled | compiled | n/a |
+| `e1-off` | E1 checkout, `serve-e1.sh` mixed | eager | compiled | 0 |
+| `e1-on` | E1 checkout, `serve-e1.sh` mixed | eager | compiled | 4096 |
+
+Controls, identical to the official B0 campaign:
+
+- the frozen traces and their checksums, read from the B0 checkout;
+- absolute QPS values, with no recalibration for E1;
+- datasets, output length 16, model snapshot, `max_num_batched_tokens` 8192,
+  64 sequences per worker and GPU memory utilization 0.90;
+- the corrected research proxy (2 s keep-alive expiry) for every arm;
+- B0's benchmark client and per-run procedure, identical for all three arms:
+    - fresh prefill, decode and proxy processes;
+    - wait for the GPUs to be idle;
+    - the same 128-token warm-up request through the proxy;
+    - trace checksum verification, then the timed client;
+    - metrics and GPU samples;
+    - cleanup.
+- no correctness probes, no DEBUG logging and no `--cudagraph-metrics`. The
+  driver refuses `VLLM_LOGGING_LEVEL` other than unset or INFO, and the
+  validator rejects any DEBUG line, probe file or CUDA-graph metrics table in a
+  timed run.
+
+Arm-specific execution details:
+
+- **Compile caches:** every arm has its own compile cache,
+  `vllm-cache/<arm>` inside the pilot root. Each arm's first run compiles cold
+  and its later runs load from the cache, which the report shows per run. No
+  arm reuses another arm's or the official campaign's artifacts, and the
+  shared cache is never written.
+- **Excluded from timing:** compilation and CUDA-graph capture happen during
+  server startup, before the warm-up. The timed window starts only after the
+  warm-up and the trace check.
+- **Startup evidence gate:** both B0 workers and the E1 decoder must show
+  compilation and graph capture in their startup logs; the E1 prefill worker
+  must show neither.
+
+B0 equivalence and provenance:
+
+- The B0 checkout used by the pilot may be newer than the official campaign
+  commit `1201303fc3ec7555662580edae42a56e6cdbb36f`, but only under both of
+  these conditions:
+    - that commit is an ancestor of the B0 HEAD;
+    - none of the benchmark paths differ (`git diff`, checked at run time).
+- The benchmark paths are:
+    - `vllm`, `csrc`, `cmake`, `requirements`, `CMakeLists.txt`, `setup.py`,
+    `pyproject.toml`;
+    - the proxy, workloads (client, traces, datasets) and configs;
+    - `serve-b0.sh`, `b0-common.sh` and `run-b0-official.sh`;
+    - B0's analyzers used for validation.
+- Commit 71f316313573667865adf7a5347acc59dd6a9e33 differs from the campaign
+  commit only in new analysis scripts, analysis PBS jobs, tests and docs.
+- Every job and attempt records three commits: the E1 commit, the B0 HEAD and
+  the campaign commit (`attempt.json`, `b0-benchmark-equivalence.txt`).
+
+Analysis (`analysis/analyze_e1_pilot.py`):
+
+- **Paired differences** per condition, given both as absolute values and as a
+  percentage of the reference arm:
+    - e1-on − e1-off isolates E1 chunking;
+    - e1-off − b0 isolates eager prefill and the E1 checkout.
+- **Primary metrics:** TTFT and TPOT, each as mean, P95 and P99.
+- **Secondary metrics:** JCT and achieved throughput.
+- **Execution metrics, also paired:**
+    - request completion rate and failed requests;
+    - NIXL failures on each worker;
+    - dispatch accuracy: arrival error (actual − expected arrival) mean, P99 and
+    maximum, dispatch lag P99, and dispatch rate.
+- **Diagnostic measurements:** GPU utilization, KV capacity and usage,
+  queueing, preemptions, prefix-cache hits and NIXL transfer time.
+- **Activation memory** is logged only at DEBUG level. It is therefore measured
+  only in the memory sessions; in timed runs it is `n/a` by design.
+- With one run per cell, differences are reported without intervals or
+  significance claims. Missing values are `n/a`, never zero.
+
+TPOT stays primary. It is not a negative control, because a different prefill
+schedule can change decode concurrency and so TPOT. In B0, WL1 2× TPOT tails
+varied between repetitions (P95 CV 15.2%, P99 CV 11.0%, cause unconfirmed). So
+a single-run pilot TPOT difference at wl1-x2 of that size is within B0's own
+run-to-run spread.
+
+### Hypotheses, not findings
+
+These are predictions; the diagnostic and pilot test them:
+
+- **H-KV:** E1 frees about 1.5% more KV capacity at the full-model level. The
+  standalone MLP reduction of about 40.5% at 8192 tokens applies to one
+  layer's MLP intermediate, not to the whole profiled peak.
+- **H-perf:** at these loads, E1's effect on TTFT and TPOT is small. Eager
+  prefill (e1-off vs b0) may cost more than chunking (e1-on vs e1-off).
+- **H-freq:** chunking activates only on forwards above 4096 rows, so how often
+  it activates depends on how WL1 and WL2 batch.
+
+## Resource estimates
+
+B0's measured time per repetition was 1.6–2.0 h for 12 runs (`docs/official-b0.md`
+§7.3, about 8–10 min per run). The pilot's estimate assumes E1 arms take 1.25× a
+B0 run, because eager prefill and the per-arm compile run are slower, and adds a
+1.5× margin, so the pilot job requests the 3 h maximum (4 B0 runs plus
+8 E1 runs at 1.25× is about 14 B0-run equivalents). Until NSCC queue limits
+are confirmed, no job is planned beyond 3 h. Charging is 64 SU per GPU-hour on
+2 GPUs (128 SU per wall-hour).
+
+| Job | Runs | Expected wall | SU expected | SU at walltime |
+| --- | --- | --- | --- | --- |
+| Mixed-mode correctness | 6 sessions | about 1.3 h | about 170 | 320 (2.5 h) |
+| Diagnostic | 6 memory + 4 activation | about 1.1 h | about 140 | 256 (`-l walltime=02:00:00`) |
+| Pilot | 12 timed | about 1.9–2.3 h | about 240–300 | 384 (3 h) |
+| Full 72-run campaign (estimate only, not prepared) | 72 | 6 jobs, each under 3 h | about 1,200–1,550 | 2,304 |
+
+Before submitting, replace these documented figures with the measured B0 timings.
+The command below reads only `started-at`, `finished-at` and `host.txt` files,
+and runs in seconds:
+
+```bash
+cd "$HOME/fyp/vllm-e1/research/prefill_pd"
+$HOME/.venvs/prefill-workloads/bin/python scripts/e1_plan.py estimate \
+    --manifest "$HOME/fyp/vllm-fyp/research/prefill_pd/configs/official-conditions.json" \
+    --plan configs/e1-pilot-plan.json \
+    --b0-campaign "$HOME/fyp/results/b0-official-seed0-v2"
+```
+
+If the estimate exceeds the job's walltime, resubmit the same plan: the
+driver skips runs that already have a valid attempt.
+
+## Runbook order
+
+1. Mixed-mode correctness (above). Stop if it fails.
+2. Diagnostic: `qsub -l walltime=02:00:00 -v E1_PLAN=diagnostic,EXPECTED_E1_COMMIT=<e1>,EXPECTED_B0_COMMIT=<b0> scripts/e1-pilot.pbs`
+3. Pilot: `qsub -v E1_PLAN=pilot,EXPECTED_E1_COMMIT=<e1>,EXPECTED_B0_COMMIT=<b0> scripts/e1-pilot.pbs`
+4. Review the KV capacity, chunking frequency and paired pilot differences.
+   Then decide whether to prepare the full paired campaign.
+
+`EXPECTED_B0_COMMIT` is the B0 checkout's current commit. It provides the
+frozen inputs, the client and `serve-b0.sh`; the pilot verifies the traces
+against their recorded checksums. Both checkouts must be clean.
+`B0_CAMPAIGN_COMMIT` defaults to `1201303fc3ec7555662580edae42a56e6cdbb36f`
+in `e1-pilot.pbs`. The runner refuses a B0 checkout whose benchmark paths
+differ from it.
+
+Compiled E1 and a larger token budget are out of scope here.
+
+## Deferred: larger prefill token budget
+
+**Not prepared.** This changes the frozen 8192-token budget and is deferred
+until the mixed-mode pilot has been reviewed. The original plan was: these matched eager
 configurations with the probe disabled (leave `E1_PROBE_DIR` unset):
 
 | Configuration | Producer budget | E1 chunking |

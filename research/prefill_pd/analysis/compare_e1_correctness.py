@@ -11,6 +11,18 @@ Reads one validate-e1-pdd result directory containing the sessions
 job's ``sessions.json`` completion record is missing; nothing is compared on
 partial data. Thresholds are fixed here before the GPU run and must not be
 tuned after observing E1 results.
+
+``meta.json`` ``config.exec_mode`` selects the execution mode; it is absent
+(eager) in every result produced before the mixed mode existed, and eager
+analysis is unchanged. In ``mixed`` mode (eager prefill, compiled decode) the
+decoder has no per-layer module records, so its batch shapes come from the
+probe's scheduler-step records, and an ``exec_mode`` gate per session checks
+the execution mode each worker actually resolved (exec record) and its startup
+log evidence (torch.compile or cache load and CUDA-graph capture on the
+decoder only). A ``research_proxy`` gate per PDD session checks the proxy's
+``PD_PROXY_CONFIG`` line for the corrected 2 s keep-alive expiry. CUDA-graph
+runtime modes logged by ``--cudagraph-metrics`` are report-only, because the
+tables appear only at vLLM's stats-logging interval.
 """
 
 import argparse
@@ -20,6 +32,8 @@ import math
 import statistics
 import sys
 from pathlib import Path
+
+import regex as re
 
 # Provisional engineering acceptance thresholds, fixed before the GPU run and
 # not to be tuned after E1 results are seen. They are not BF16 guarantees.
@@ -92,19 +106,39 @@ def load_session(root: Path, name: str) -> dict:
         "client": json.loads((d / "client.json").read_text()),
         "meta": json.loads((d / "meta.json").read_text()),
         "probe": {},
+        "steps": {},
+        "exec": {},
         "logs": {},
+        "log_text": {},
     }
+    session["exec_mode"] = (session["meta"].get("config") or {}).get(
+        "exec_mode", "eager"
+    )
     for path in sorted((d / "probe").glob("*.jsonl")):
         role = path.name.split("-", 1)[0]
         records = session["probe"].setdefault(role, [])
         with path.open() as f:
-            records.extend(json.loads(line) for line in f if line.strip())
-    for records in session["probe"].values():
-        records.sort(key=lambda r: r["t0"])
-    for role in ("prefill", "decode"):
+            for line in f:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                kind = record.get("kind")
+                if kind is None:
+                    records.append(record)
+                else:
+                    session[kind if kind == "exec" else "steps"].setdefault(
+                        role, []
+                    ).append(record)
+    for group in ("probe", "steps", "exec"):
+        for records in session[group].values():
+            records.sort(key=lambda r: r["t0"])
+    for role in ("prefill", "decode", "proxy"):
         log = d / f"{role}.log"
         if log.exists():
             text = log.read_text(errors="replace")
+            session["log_text"][role] = text
+            if role == "proxy":
+                continue
             found = {}
             for line in text.splitlines():
                 for prefix, (key, unit) in LOG_VALUES.items():
@@ -137,6 +171,27 @@ def set_forwards(session: dict, set_name: str, role: str) -> list[dict]:
 
 def shapes(forwards: list[dict]) -> list:
     return [r["mlp_rows"] for r in forwards]
+
+
+def module_role(session: dict, role: str) -> bool:
+    """Whether the role has per-layer module records (not a compiled decoder)."""
+    return not (session["exec_mode"] == "mixed" and role == "decode")
+
+
+def batch_shapes(session: dict, set_name: str, role: str) -> list:
+    """Per-forward token counts in the set window.
+
+    Module records give MLP rows; a compiled decoder gives the scheduled token
+    count of each nonempty scheduler step instead.
+    """
+    if module_role(session, role):
+        return shapes(set_forwards(session, set_name, role))
+    s = session["sets"][set_name]
+    return [
+        [r["tokens"]]
+        for r in session["steps"].get(role, [])
+        if r["tokens"] > 0 and s["t_start"] <= r["t0"] <= s["t_end"]
+    ]
 
 
 def requests_by_id(session: dict, set_name: str) -> dict:
@@ -230,8 +285,14 @@ def check_activation(rep: Report, session: dict) -> None:
     chunk = session["meta"]["prefill_chunk_size"]
     problems, layers = [], set()
     for role, expected in (("prefill", chunk), ("decode", 0)):
-        records = session["probe"].get(role, [])
         expected_records = session["meta"]["kind"] == "pdd" or role == "prefill"
+        if not module_role(session, role):
+            if expected_records and not session["steps"].get(role):
+                problems.append(f"{role}: no step records")
+            if session["probe"].get(role):
+                problems.append(f"{role}: module hooks ran on a compiled worker")
+            continue
+        records = session["probe"].get(role, [])
         if expected_records and not records:
             problems.append(f"{role}: no probe records")
         for r in records:
@@ -266,6 +327,154 @@ def check_activation(rep: Report, session: dict) -> None:
         rep.gate(f"{session['name']}:e1_exercised", not unexercised, sets=unexercised)
 
 
+# Startup log evidence of compilation (fresh or from the compile cache) and of
+# CUDA-graph capture, as logged by this vLLM pin at INFO level.
+COMPILE_EVIDENCE = {
+    "dynamo_transform": re.compile(r"Dynamo bytecode transform time"),
+    "aot_loaded": re.compile(r"Directly load AOT compilation"),
+    "graph_compiled": re.compile(r"Compiling a graph for compile range"),
+    "graph_loaded": re.compile(r"Directly load the compiled graph"),
+    "cudagraph_captured": re.compile(r"Graph capturing finished"),
+}
+COMPILE_ACTIVITY = re.compile(
+    r"Dynamo bytecode transform|Compiling a graph|Directly load|"
+    r"Capturing CUDA graphs|Graph capturing finished|[Rr]ecompil"
+)
+CUDAGRAPH_ROW = re.compile(
+    r"^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([A-Z_]+)\s*\|\s*(\d+)\s*\|\s*$",
+    re.M,
+)
+PROXY_CONFIG = "PD_PROXY_CONFIG "
+RESEARCH_PROXY_KEEPALIVE_S = 2.0
+
+
+def compile_evidence(log: str) -> dict:
+    """Counts of compile and capture log lines; cache cold, warm or None."""
+    counts = {k: len(p.findall(log)) for k, p in COMPILE_EVIDENCE.items()}
+    compiled = any(
+        counts[k]
+        for k in ("dynamo_transform", "aot_loaded", "graph_compiled", "graph_loaded")
+    )
+    if counts["graph_compiled"]:
+        cache = "cold"
+    elif counts["graph_loaded"] or counts["aot_loaded"]:
+        cache = "warm"
+    else:
+        cache = None
+    return {
+        **counts,
+        "compiled": compiled,
+        "cudagraphs_captured": counts["cudagraph_captured"] > 0,
+        "compile_cache": cache,
+    }
+
+
+def cudagraph_runtime(log: str) -> dict | None:
+    """Batches by CUDA-graph runtime mode from --cudagraph-metrics tables."""
+    rows = CUDAGRAPH_ROW.findall(log)
+    if not rows:
+        return None
+    by_mode: dict[str, int] = {}
+    for _unpadded, _padded, _paddings, mode, count in rows:
+        by_mode[mode] = by_mode.get(mode, 0) + int(count)
+    total = sum(by_mode.values())
+    return {
+        "batches": total,
+        "batches_by_runtime_mode": by_mode,
+        "graph_replay_fraction": (total - by_mode.get("NONE", 0)) / total,
+    }
+
+
+def proxy_keepalive(log: str) -> float | None:
+    for line in log.splitlines():
+        if line.startswith(PROXY_CONFIG):
+            with contextlib.suppress(ValueError, AttributeError):
+                return json.loads(line[len(PROXY_CONFIG) :]).get("keepalive_expiry_s")
+    return None
+
+
+EXPECTED_EXEC = {
+    "prefill": {"enforce_eager": True, "compiled": False},
+    "decode": {"enforce_eager": False, "compiled": True},
+}
+
+
+def check_exec_mode(rep: Report, session: dict) -> None:
+    """Mixed mode only: each worker resolved the intended execution mode."""
+    chunk = session["meta"]["prefill_chunk_size"]
+    roles = ("prefill", "decode") if session["meta"]["kind"] == "pdd" else ("prefill",)
+    problems, seen = [], {}
+    for role in roles:
+        records = session["exec"].get(role, [])
+        if not records:
+            problems.append(f"{role}: no exec record")
+            continue
+        want = EXPECTED_EXEC[role]
+        want_chunk = chunk if role == "prefill" else 0
+        for r in records:
+            compiled = r["compilation_mode"] != "NONE" and r["cudagraph_mode"] != "NONE"
+            uncompiled = (
+                r["compilation_mode"] == "NONE" and r["cudagraph_mode"] == "NONE"
+            )
+            if r["enforce_eager"] != want["enforce_eager"]:
+                problems.append(f"{role}: enforce_eager={r['enforce_eager']}")
+            if not (compiled if want["compiled"] else uncompiled):
+                problems.append(
+                    f"{role}: compilation={r['compilation_mode']} "
+                    f"cudagraph={r['cudagraph_mode']}"
+                )
+            if r["hybrid_prefill_chunk_size"] != want_chunk:
+                problems.append(f"{role}: chunk={r['hybrid_prefill_chunk_size']}")
+        seen[role] = records[0]
+        log = session["log_text"].get(role)
+        if log is None:
+            problems.append(f"{role}: no server log")
+            continue
+        ev = compile_evidence(log)
+        if want["compiled"] and not (ev["compiled"] and ev["cudagraphs_captured"]):
+            problems.append(f"{role}: log shows no compilation or CUDA-graph capture")
+        if not want["compiled"] and (ev["compiled"] or ev["cudagraphs_captured"]):
+            problems.append(f"{role}: eager worker logged compilation or capture")
+        rep.data.setdefault("compile_evidence", {}).setdefault(session["name"], {})[
+            role
+        ] = ev
+        rep.data.setdefault("cudagraph_runtime", {}).setdefault(session["name"], {})[
+            role
+        ] = cudagraph_runtime(log)
+    rep.data.setdefault("exec_records", {})[session["name"]] = seen
+    rep.gate(f"{session['name']}:exec_mode", not problems, problems=problems[:20])
+
+
+def check_research_proxy(rep: Report, session: dict) -> None:
+    """Mixed mode, PDD sessions: the corrected research proxy (2 s keep-alive)."""
+    found = proxy_keepalive(session["log_text"].get("proxy") or "")
+    rep.gate(
+        f"{session['name']}:research_proxy",
+        found == RESEARCH_PROXY_KEEPALIVE_S,
+        keepalive_expiry_s=found,
+        expected=RESEARCH_PROXY_KEEPALIVE_S,
+    )
+
+
+def report_step_consistency(rep: Report, session: dict) -> None:
+    """Mixed mode, report-only: eager prefill steps match its MLP forwards."""
+    steps = [r["tokens"] for r in session["steps"].get("prefill", []) if r["tokens"]]
+    mlp = [
+        r["mlp_rows"][0] for r in session["probe"].get("prefill", []) if r["mlp_rows"]
+    ]
+    rep.data.setdefault("prefill_step_consistency", {})[session["name"]] = {
+        "steps": len(steps),
+        "mlp_forwards": len(mlp),
+        "step_tokens_in_mlp_rows_order": bool(steps) and _subsequence(steps, mlp),
+    }
+
+
+def _subsequence(needle: list, hay: list) -> bool:
+    """Every step appears as a forward, in order (profiling adds forwards)."""
+    it = iter(hay)
+    return all(any(x == y for y in it) for x in needle)
+
+
 def outputs_identical(a: dict, b: dict, keys: tuple) -> list[str]:
     return [k for k in keys if a.get(k) != b.get(k)]
 
@@ -274,7 +483,7 @@ def check_exact(rep: Report, name: str, x: dict, y: dict, sets, roles, keys) -> 
     diffs = []
     for s in sets:
         for role in roles:
-            if shapes(set_forwards(x, s, role)) != shapes(set_forwards(y, s, role)):
+            if batch_shapes(x, s, role) != batch_shapes(y, s, role):
                 diffs.append({"set": s, "batch_shapes_differ": role})
         rx, ry = requests_by_id(x, s), requests_by_id(y, s)
         for rid in rx:
@@ -536,9 +745,7 @@ def transfer_conditions(off: dict, on: dict, set_name: str) -> list[str]:
     kv = [x["logs"].get("decode", {}).get("gpu_kv_cache_tokens") for x in (off, on)]
     if kv[0] is None or kv[0] != kv[1]:
         reasons.append(f"decoder KV capacity {kv}")
-    if shapes(set_forwards(off, set_name, "decode")) != shapes(
-        set_forwards(on, set_name, "decode")
-    ):
+    if batch_shapes(off, set_name, "decode") != batch_shapes(on, set_name, "decode"):
         reasons.append("decoder forward shapes differ")
     for name in TRANSFER_EVIDENCE:
         d = [_delta(x, set_name, "decode", name) for x in (off, on)]
@@ -616,9 +823,17 @@ def check_complete(rep: Report, root: Path) -> dict | None:
         ) or (meta.get("prefill_chunk_size", 0) > 0) != enabled:
             problems.append(f"{name}: kind, plan or chunk size differs from spec")
         roles = ("prefill", "decode") if kind == "pdd" else ("prefill",)
-        missing_probe = [r for r in roles if not x["probe"].get(r)]
+        missing_probe = [
+            r
+            for r in roles
+            if not (x["probe"] if module_role(x, r) else x["steps"]).get(r)
+        ]
         if missing_probe:
             problems.append(f"{name}: no probe records for {missing_probe}")
+        if x["exec_mode"] == "mixed":
+            missing_exec = [r for r in roles if not x["exec"].get(r)]
+            if missing_exec:
+                problems.append(f"{name}: no exec records for {missing_exec}")
         got_sets = [st["name"] for st in client["sets"]]
         if got_sets != list(set_names):
             problems.append(f"{name}: sets {got_sets}")
@@ -659,14 +874,13 @@ def report_control_perturbation(rep: Report, s: dict) -> None:
     off, ctrl, d_off = s["off-a"], s["ctrl"], s["direct-off"]
     pdd = {
         st: {
-            role: shapes(set_forwards(off, st, role))
-            != shapes(set_forwards(ctrl, st, role))
+            role: batch_shapes(off, st, role) != batch_shapes(ctrl, st, role)
             for role in ("prefill", "decode")
         }
         for st in PDD_SEQ_SETS
     }
-    direct = shapes(set_forwards(d_off, "D1", "prefill")) != shapes(
-        set_forwards(d_off, "D1c", "prefill")
+    direct = batch_shapes(d_off, "D1", "prefill") != batch_shapes(
+        d_off, "D1c", "prefill"
     )
     rep.data["control_perturbation"] = {
         "pdd_ctrl_vs_off_a_shapes_differ": pdd,
@@ -686,9 +900,16 @@ def analyze(root: Path) -> Report:
     rep.gate(
         "prompt_manifest_identical", len(manifests) == 1, digests=sorted(manifests)
     )
+    modes = sorted({x["exec_mode"] for x in s.values()})
+    rep.data["exec_modes"] = modes
     for x in s.values():
         check_completion(rep, x)
         check_activation(rep, x)
+        if x["exec_mode"] == "mixed":
+            check_exec_mode(rep, x)
+            report_step_consistency(rep, x)
+            if x["meta"]["kind"] == "pdd":
+                check_research_proxy(rep, x)
         if x["meta"]["kind"] == "pdd":
             check_nixl(rep, x)
     off, off_b, on, ctrl = (s[n] for n in PDD_SESSIONS)
@@ -717,7 +938,7 @@ def analyze(root: Path) -> Report:
         {"set": st, "role": role}
         for st in PDD_SEQ_SETS
         for role in ("prefill", "decode")
-        if shapes(set_forwards(off, st, role)) != shapes(set_forwards(on, st, role))
+        if batch_shapes(off, st, role) != batch_shapes(on, st, role)
     ]
     rep.gate(
         "matched:on_vs_off_sequential_batch_shapes", not mismatched, sets=mismatched

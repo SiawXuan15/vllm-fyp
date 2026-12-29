@@ -1,0 +1,104 @@
+{
+  "plan": "e1-pilot-v1",
+  "kind": "pilot",
+  "seed": 1,
+  "repetition_label": "pilot",
+  "manifest_campaign": "b0-official-seed0-v2",
+  "manifest_sha256": "e43e40ce92b0f7cb8d0fcf3739f4473296b4e5649035d82e51b1cfb0c3fccd04",
+  "chunk_size": 4096,
+  "max_num_batched_tokens": 8192,
+  "arms": {
+    "b0": {
+      "launcher": "serve-b0",
+      "exec_mode": "compiled",
+      "chunk": 0,
+      "probe": false
+    },
+    "e1-off": {
+      "launcher": "serve-e1",
+      "exec_mode": "mixed",
+      "chunk": 0,
+      "probe": false
+    },
+    "e1-on": {
+      "launcher": "serve-e1",
+      "exec_mode": "mixed",
+      "chunk": 4096,
+      "probe": false
+    }
+  },
+  "runs": [
+    {
+      "type": "benchmark",
+      "arm": "b0",
+      "condition": "wl2-x2",
+      "position": 1
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-on",
+      "condition": "wl2-x2",
+      "position": 2
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-off",
+      "condition": "wl2-x2",
+      "position": 3
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-off",
+      "condition": "wl1-x1",
+      "position": 4
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-on",
+      "condition": "wl1-x1",
+      "position": 5
+    },
+    {
+      "type": "benchmark",
+      "arm": "b0",
+      "condition": "wl1-x1",
+      "position": 6
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-off",
+      "condition": "wl1-x4",
+      "position": 7
+    },
+    {
+      "type": "benchmark",
+      "arm": "b0",
+      "condition": "wl1-x4",
+      "position": 8
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-on",
+      "condition": "wl1-x4",
+      "position": 9
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-on",
+      "condition": "wl1-x2",
+      "position": 10
+    },
+    {
+      "type": "benchmark",
+      "arm": "e1-off",
+      "condition": "wl1-x2",
+      "position": 11
+    },
+    {
+      "type": "benchmark",
+      "arm": "b0",
+      "condition": "wl1-x2",
+      "position": 12
+    }
+  ]
+}

@@ -11,6 +11,16 @@
 #   GPU_MEMORY_UTILIZATION (from b0.env), E1_REPO, E1_PY, E1_PIN,
 #   E1_PREFILL_CHUNK_SIZE (0 = E1 off), E1_GPU for prefill/decode.
 # Optional: E1_PROBE_DIR (correctness runs only), E1_GPU_MEMORY_UTILIZATION.
+#   E1_EXEC_MODE: eager (default; both workers --enforce-eager, as in every
+#     run before the mixed mode existed) or mixed (eager prefill, decode with
+#     vLLM's default torch.compile and CUDA graphs, as in compiled B0).
+#   E1_PROXY: toy (default; upstream toy proxy) or research (E1_RESEARCH_PROXY,
+#     the corrected B0 research proxy, verified by the caller).
+#   E1_SERVED_MODEL_NAME (default e1-pdd).
+#   E1_CUDAGRAPH_METRICS=1 adds --cudagraph-metrics (vLLM logs the CUDA-graph
+#     runtime mode of every scheduled batch). Untimed runs only.
+#   E1_LAUNCH_RECORD=1 prints one "E1_LAUNCH {json}" line with the resolved
+#     settings before starting (performance runner evidence; off by default).
 set -euo pipefail
 
 : "${E1_REPO:?}" "${E1_PY:?}" "${E1_PIN:?}" "${MODEL:?}" "${DTYPE:?}"
@@ -19,6 +29,16 @@ set -euo pipefail
 [[ $(uname -s) == Linux ]] || { echo 'Linux NVIDIA server required' >&2; exit 1; }
 [[ $E1_PREFILL_CHUNK_SIZE =~ ^(0|[1-9][0-9]*)$ ]] || {
     echo "Invalid E1_PREFILL_CHUNK_SIZE: $E1_PREFILL_CHUNK_SIZE" >&2; exit 1; }
+EXEC_MODE=${E1_EXEC_MODE:-eager}
+[[ $EXEC_MODE == eager || $EXEC_MODE == mixed ]] || {
+    echo "Invalid E1_EXEC_MODE: $EXEC_MODE (eager|mixed)" >&2; exit 1; }
+PROXY=${E1_PROXY:-toy}
+[[ $PROXY == toy || $PROXY == research ]] || {
+    echo "Invalid E1_PROXY: $PROXY (toy|research)" >&2; exit 1; }
+SERVED_NAME=${E1_SERVED_MODEL_NAME:-e1-pdd}
+CG_METRICS=${E1_CUDAGRAPH_METRICS:-0}
+[[ $CG_METRICS == 0 || $CG_METRICS == 1 ]] || {
+    echo "Invalid E1_CUDAGRAPH_METRICS: $CG_METRICS (0|1)" >&2; exit 1; }
 
 PREFILL_PORT=${E1_PREFILL_PORT:-8310}
 DECODE_PORT=${E1_DECODE_PORT:-8320}
@@ -38,6 +58,20 @@ git diff --quiet "$E1_PIN" -- csrc cmake CMakeLists.txt setup.py pyproject.toml 
 export PYTHONPATH="$E1_REPO:$E1_REPO/research/prefill_pd/scripts"
 export PYTHONDONTWRITEBYTECODE=1 VLLM_BATCH_INVARIANT=0
 
+launch_record() {  # launch_record ROLE ENFORCE_EAGER CHUNK UTIL
+    [[ ${E1_LAUNCH_RECORD:-0} == 1 ]] || return 0
+    printf 'E1_LAUNCH {"role":"%s","exec_mode":"%s","enforce_eager":%s,' \
+        "$1" "$EXEC_MODE" "$2"
+    printf '"chunk":%s,"proxy":"%s","served_model_name":"%s",' "$3" "$PROXY" "$SERVED_NAME"
+    printf '"probe":%s,"probe_steps":"%s","probe_modules":"%s",' \
+        "$([[ -n ${E1_PROBE_DIR:-} ]] && echo true || echo false)" \
+        "${E1_PROBE_STEPS:-0}" "${E1_PROBE_MODULES:-1}"
+    printf '"gpu_memory_utilization":"%s","max_num_seqs":"%s","cache_root":"%s",' \
+        "$4" "$MAX_NUM_SEQS" "${VLLM_CACHE_ROOT:-}"
+    printf '"cudagraph_metrics":"%s","logging_level":"%s"}\n' \
+        "$CG_METRICS" "${VLLM_LOGGING_LEVEL:-}"
+}
+
 role=${1:-}
 case "$role" in
   prefill) port=$PREFILL_PORT; side=5610; kv_role=kv_producer
@@ -46,6 +80,14 @@ case "$role" in
   decode) port=$DECODE_PORT; side=5611; kv_role=kv_consumer; chunk=0
     util=$GPU_MEMORY_UTILIZATION ;;
   proxy)
+    launch_record proxy null 0 ""
+    if [[ $PROXY == research ]]; then
+        : "${E1_RESEARCH_PROXY:?Set E1_RESEARCH_PROXY to the verified research proxy}"
+        exec "$E1_PY" "$E1_RESEARCH_PROXY" \
+          --host "$HOST" --port "$PROXY_PORT" \
+          --prefiller-hosts "$HOST" --prefiller-ports "$PREFILL_PORT" \
+          --decoder-hosts "$HOST" --decoder-ports "$DECODE_PORT"
+    fi
     exec "$E1_PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
       --host "$HOST" --port "$PROXY_PORT" \
       --prefiller-hosts "$HOST" --prefiller-ports "$PREFILL_PORT" \
@@ -56,16 +98,27 @@ esac
 : "${E1_GPU:?Set E1_GPU to one PBS-assigned CUDA device}"
 export CUDA_VISIBLE_DEVICES=$E1_GPU VLLM_NIXL_SIDE_CHANNEL_PORT=$side
 export VLLM_HYBRID_PREFILL_CHUNK_SIZE=$chunk
+eager=(--enforce-eager)
+if [[ $EXEC_MODE == mixed && $role == decode ]]; then eager=(); fi
+observe=()
+if [[ $CG_METRICS == 1 ]]; then observe=(--cudagraph-metrics); fi
 probe=()
 if [[ -n ${E1_PROBE_DIR:-} ]]; then
     export E1_PROBE_DIR E1_PROBE_LABEL=$role
+    # A compiled worker must not register module hooks; it records scheduler
+    # steps instead (see e1_worker_probe.py).
+    if [[ $EXEC_MODE == mixed ]]; then
+        export E1_PROBE_STEPS=1
+        if [[ $role == decode ]]; then export E1_PROBE_MODULES=0; fi
+    fi
     probe=(--worker-extension-cls e1_worker_probe.E1Probe)
 fi
+launch_record "$role" "$([[ ${#eager[@]} -gt 0 ]] && echo true || echo false)" "$chunk" "$util"
 exec "$E1_PY" -m vllm.entrypoints.cli.main serve "$MODEL" \
-  --served-model-name e1-pdd --tokenizer "$MODEL" --host "$HOST" --port "$port" \
+  --served-model-name "$SERVED_NAME" --tokenizer "$MODEL" --host "$HOST" --port "$port" \
   --dtype "$DTYPE" --max-model-len "$MAX_MODEL_LEN" \
   --max-num-batched-tokens "$MAX_BATCHED_TOKENS" --max-num-seqs "$MAX_NUM_SEQS" \
-  --gpu-memory-utilization "$util" --enforce-eager \
+  --gpu-memory-utilization "$util" ${eager[@]+"${eager[@]}"} \
   --enable-prefix-caching --enable-chunked-prefill --scheduling-policy fcfs \
-  --seed 0 ${probe[@]+"${probe[@]}"} \
+  --seed 0 ${probe[@]+"${probe[@]}"} ${observe[@]+"${observe[@]}"} \
   --kv-transfer-config "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"$kv_role\",\"kv_load_failure_policy\":\"fail\"}"

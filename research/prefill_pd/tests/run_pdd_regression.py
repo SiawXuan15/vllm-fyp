@@ -9,9 +9,14 @@ windows, and checks that the analyzer passes the clean result and fails each
 injected fault with exactly the expected gates and status. No GPU, vLLM
 import or pytest is needed:
 
-    python -I research/prefill_pd/tests/run_pdd_regression.py
+    python -I research/prefill_pd/tests/run_pdd_regression.py [--exec-mode M]
+
+``--exec-mode`` is ``eager`` (the original setup), ``mixed`` (eager prefill,
+compiled decode: the decoder has only scheduler-step and exec records) or
+``both`` (default).
 """
 
+import argparse
 import json
 import shutil
 import subprocess
@@ -37,6 +42,13 @@ SESSIONS = (
     ("direct-off", "direct", 0, "direct", 0.0),
     ("direct-on", "direct", CHUNK, "direct", 0.01),
 )
+MODE = "eager"
+EXEC = {
+    "prefill": {"enforce_eager": True, "compilation_mode": "NONE",
+                "cudagraph_mode": "NONE"},
+    "decode": {"enforce_eager": False, "compilation_mode": "VLLM_COMPILE",
+               "cudagraph_mode": "FULL_AND_PIECEWISE"},
+}  # fmt: skip
 
 
 def write_datasets(work: Path) -> None:
@@ -88,6 +100,51 @@ def probe_record(t0: float, rows: int, chunk: int) -> dict:
     }
 
 
+def step_record(t0: float, tokens: int) -> dict:
+    return {"kind": "step", "t0": t0, "t1": t0 + 1e-4, "tokens": tokens, "requests": 1}
+
+
+def exec_record(t0: float, role: str, chunk: int) -> dict:
+    return {"kind": "exec", "t0": t0, **EXEC[role], "hybrid_prefill_chunk_size": chunk}
+
+
+def to_mixed(prefill: list[dict], decode: list[dict], start: float, chunk: int):
+    """Mixed mode: prefill adds steps; a compiled decoder has steps only."""
+    pre = [exec_record(start, "prefill", chunk), *prefill]
+    pre += [step_record(r["t0"], r["mlp_rows"][0]) for r in prefill[1:]]
+    dec = [exec_record(start, "decode", 0)]
+    dec += [step_record(r["t0"], r["mlp_rows"][0]) for r in decode[1:]]
+    return pre, dec
+
+
+# Startup and --cudagraph-metrics lines of a compiled decoder, as vLLM logs them.
+MIXED_DECODE_LOG = """INFO Dynamo bytecode transform time: 4.10 s
+INFO Compiling a graph for compile range (1, 8192) takes 21.30 s
+INFO Graph capturing finished in 14 secs, took 0.52 GiB
+INFO **CUDAGraph Config Settings:**
+**CUDAGraph Stats:**
+| Unpadded Tokens | Padded Tokens | Num Paddings | Runtime Mode | Count |
+|-----|-----|-----|-----|-----|
+| 1   | 1   | 0   | FULL | 120 |
+| 2   | 2   | 0   | FULL | 8   |
+"""
+
+
+def append_log(session: str, role: str, text: str) -> Callable[[Path], None]:
+    def apply(d: Path) -> None:
+        path = d / session / f"{role}.log"
+        path.write_text(path.read_text() + text)
+
+    return apply
+
+
+def replace_log(session: str, role: str, text: str) -> Callable[[Path], None]:
+    def apply(d: Path) -> None:
+        (d / session / f"{role}.log").write_text(text)
+
+    return apply
+
+
 def synthesize(d: Path, kind: str, chunk: int, plan: str) -> None:
     """Probe records, logs and metadata as validate-e1-pdd.pbs would leave them."""
     client = json.loads((d / "client.json").read_text())
@@ -109,13 +166,20 @@ def synthesize(d: Path, kind: str, chunk: int, plan: str) -> None:
                 for i in range(r["max_tokens"]):
                     t = r["t_send"] + span * (i + 1) / (r["max_tokens"] + 2)
                     decode.append(probe_record(t, 1, 0))
+    if MODE == "mixed":
+        prefill, decode = to_mixed(prefill, decode, start - 10, chunk)
     write_jsonl(d / "probe" / "prefill-100.jsonl", prefill)
     if kind == "pdd":
         write_jsonl(d / "probe" / "decode-200.jsonl", decode)
         (d / "decode.log").write_text(
             "INFO GPU KV cache size: 141,152 tokens, Maximum concurrency 2.15x\n"
             "INFO Available KV cache memory: 17.23 GiB\n"
+            + (MIXED_DECODE_LOG if MODE == "mixed" else "")
         )
+        if MODE == "mixed":
+            (d / "proxy.log").write_text(
+                'PD_PROXY_CONFIG {"keepalive_expiry_s": 2.0, "retries": 0}\n'
+            )
     kv = "150,016" if chunk else "141,152"
     (d / "prefill.log").write_text(f"INFO GPU KV cache size: {kv} tokens, x\n")
     (d / "gpu.csv").write_text("t, 0, GPU-a, 35000\nt, 1, GPU-b, 36000\n")
@@ -128,6 +192,8 @@ def synthesize(d: Path, kind: str, chunk: int, plan: str) -> None:
         "gpu_memory_utilization": "0.70" if kind == "direct" else "0.90",
         "probe": True,
     }
+    if MODE == "mixed":
+        config["exec_mode"] = "mixed"
     meta = {"kind": kind, "prefill_chunk_size": chunk, "plan": plan, "config": config}
     (d / "meta.json").write_text(json.dumps(meta))
 
@@ -216,11 +282,20 @@ def edit_client(session: str, fn: Callable[[dict], object]) -> Callable[[Path], 
     return apply
 
 
-def edit_probe(session: str, role: str, fn) -> Callable[[Path], None]:
+def edit_probe(
+    session: str, role: str, fn, all_kinds: bool = False
+) -> Callable[[Path], None]:
+    """Edit module records only (step and exec records kept), or all records."""
+
     def apply(d: Path) -> None:
         path = next((d / session / "probe").glob(f"{role}-*.jsonl"))
         records = [json.loads(x) for x in path.read_text().splitlines()]
-        fn(records)
+        if all_kinds:
+            fn(records)
+        else:
+            modules = [r for r in records if "kind" not in r]
+            fn(modules)
+            records = [r for r in records if "kind" in r] + modules
         write_jsonl(path, records)
 
     return apply
@@ -274,6 +349,37 @@ def shift_decode_rows(d: Path) -> None:
     rec = next(r for r in records if window["t_start"] <= r["t0"] <= window["t_end"])
     rec.update(mlp_rows=[2], gate_up_rows_first=[2], max_gate_up_rows=2)
     write_jsonl(path, records)
+
+
+def shift_decode_step(d: Path) -> None:
+    window = find_set(load(d, "on"), "S2")
+    path = next((d / "on" / "probe").glob("decode-*.jsonl"))
+    records = [json.loads(x) for x in path.read_text().splitlines()]
+    rec = next(
+        r
+        for r in records
+        if r.get("kind") == "step" and window["t_start"] <= r["t0"] <= window["t_end"]
+    )
+    rec["tokens"] = 2
+    write_jsonl(path, records)
+
+
+def edit_exec(session: str, role: str, **fields) -> Callable[[Path], None]:
+    def fn(records: list[dict]) -> None:
+        next(r for r in records if r.get("kind") == "exec").update(fields)
+
+    return edit_probe(session, role, fn, all_kinds=True)
+
+
+def drop_kind(session: str, role: str, kind: str) -> Callable[[Path], None]:
+    return edit_probe(session, role, lambda rs: rs.__setitem__(
+        slice(None), [r for r in rs if r.get("kind") != kind]), all_kinds=True)  # fmt: skip
+
+
+# Without meta config a mixed session's exec mode is unknown: incomplete, not passed.
+MIXED_EXPECT = {
+    "pdd_config_missing": ({"complete:sessions_and_sets"}, "incomplete"),
+}
 
 
 def long_direct(client: dict, set_name: str) -> dict:
@@ -435,8 +541,56 @@ CASES: list[tuple[str, Callable[[Path], None], set[str], str]] = [
 ]  # fmt: skip
 
 
-def main() -> int:
-    work = Path(tempfile.mkdtemp(prefix="e1-pdd-regression-"))
+# Cases that edit decoder module records exist only in eager mode.
+EAGER_ONLY = {"decode_activated", "batch_shapes_unmatched", "decode_probe_empty"}
+MIXED_CASES: list[tuple[str, Callable[[Path], None], set[str], str]] = [
+    ("mixed_decode_ran_eager",
+     edit_exec("off-a", "decode", enforce_eager=True, compilation_mode="NONE", cudagraph_mode="NONE"),
+     {"off-a:exec_mode"}, "failed"),
+    ("mixed_decode_without_cudagraphs",
+     edit_exec("ctrl", "decode", cudagraph_mode="NONE"),
+     {"ctrl:exec_mode"}, "failed"),
+    ("mixed_prefill_compiled",
+     edit_exec("on", "prefill", enforce_eager=False, compilation_mode="VLLM_COMPILE"),
+     {"on:exec_mode"}, "failed"),
+    ("mixed_direct_prefill_compiled",
+     edit_exec("direct-on", "prefill", cudagraph_mode="PIECEWISE"),
+     {"direct-on:exec_mode"}, "failed"),
+    ("mixed_decode_chunk_nonzero",
+     edit_exec("on", "decode", hybrid_prefill_chunk_size=CHUNK),
+     {"on:exec_mode"}, "failed"),
+    ("mixed_prefill_chunk_differs",
+     edit_exec("on", "prefill", hybrid_prefill_chunk_size=0),
+     {"on:exec_mode"}, "failed"),
+    ("mixed_decode_step_shapes_unmatched", shift_decode_step,
+     {"matched:on_vs_off_sequential_batch_shapes"}, "failed"),
+    ("mixed_decode_module_hooks_active",
+     edit_probe("off-b", "decode", lambda rs: rs.append(probe_record(rs[-1]["t0"], 1, 0)), all_kinds=True),
+     {"off-b:activation"}, "failed"),
+    ("mixed_decode_steps_missing", drop_kind("off-b", "decode", "step"),
+     {"complete:sessions_and_sets"}, "incomplete"),
+    ("mixed_decode_exec_missing", drop_kind("off-b", "decode", "exec"),
+     {"complete:sessions_and_sets"}, "incomplete"),
+    ("mixed_prefill_exec_missing", drop_kind("direct-off", "prefill", "exec"),
+     {"complete:sessions_and_sets"}, "incomplete"),
+    ("mixed_toy_proxy", replace_log("on", "proxy", "Initialized 1 prefill clients\n"),
+     {"on:research_proxy"}, "failed"),
+    ("mixed_proxy_keepalive_5s",
+     replace_log("ctrl", "proxy", 'PD_PROXY_CONFIG {"keepalive_expiry_s": 5.0}\n'),
+     {"ctrl:research_proxy"}, "failed"),
+    ("mixed_decode_log_not_compiled",
+     replace_log("off-a", "decode", "INFO GPU KV cache size: 141,152 tokens, x\n"),
+     {"off-a:exec_mode"}, "failed"),
+    ("mixed_prefill_log_compiled",
+     append_log("direct-on", "prefill", "INFO Graph capturing finished in 9 secs, took 0.4 GiB\n"),
+     {"direct-on:exec_mode"}, "failed"),
+]  # fmt: skip
+
+
+def run_mode(mode: str) -> int:
+    global MODE
+    MODE = mode
+    work = Path(tempfile.mkdtemp(prefix=f"e1-pdd-regression-{mode}-"))
     write_datasets(work)
     root = build_clean_result(work)
     clean = analyze(root)
@@ -453,7 +607,37 @@ def main() -> int:
     if gated is None or not gated["gated"]:
         failures += 1
         print("FAIL: transfer-volume gate never applied in the clean run")
-    for name, mutate, expect, status in CASES:
+    cases = CASES if mode == "eager" else [
+        c for c in CASES if c[0] not in EAGER_ONLY
+    ] + MIXED_CASES  # fmt: skip
+    if mode == "mixed":
+        exec_gates = [g for g in clean["gates"] if g["name"].endswith(":exec_mode")]
+        if len(exec_gates) != len(SESSIONS):
+            failures += 1
+            print(f"FAIL: {len(exec_gates)} exec_mode gates, expected {len(SESSIONS)}")
+        proxy_gates = [
+            g for g in clean["gates"] if g["name"].endswith(":research_proxy")
+        ]
+        if len(proxy_gates) != 4:
+            failures += 1
+            print(f"FAIL: {len(proxy_gates)} research_proxy gates, expected 4")
+        runtime = data.get("cudagraph_runtime", {}).get("off-a", {}).get("decode") or {}
+        if runtime.get("batches_by_runtime_mode") != {"FULL": 128}:
+            failures += 1
+            print(f"FAIL: decode CUDA-graph runtime report {runtime}")
+        consistency = data.get("prefill_step_consistency", {})
+        if not all(v["step_tokens_in_mlp_rows_order"] for v in consistency.values()):
+            failures += 1
+            print(f"FAIL: prefill step consistency {consistency}")
+    elif any(
+        g["name"].endswith((":exec_mode", ":research_proxy")) for g in clean["gates"]
+    ):
+        failures += 1
+        print("FAIL: eager analysis has exec_mode gates")
+    print(f"[{mode}] clean gates: {len(clean['gates'])}")
+    for name, mutate, expect, status in cases:
+        if mode == "mixed":
+            expect, status = MIXED_EXPECT.get(name, (expect, status))
         case = work / f"case-{name}"
         shutil.copytree(root, case)
         mutate(case)
@@ -464,7 +648,19 @@ def main() -> int:
         print(f"[{'ok' if ok else 'FAIL'}] {name}: {result['status']} {sorted(got)}")
         if not ok:
             print(f"    expected: {status} {sorted(expect)}")
-    print(f"{len(CASES)} cases, {failures} failures; work dir {work}")
+    print(f"[{mode}] {len(cases)} cases, {failures} failures; work dir {work}")
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--exec-mode", choices=("eager", "mixed", "both"), default="both"
+    )
+    mode = parser.parse_args().exec_mode
+    modes = ("eager", "mixed") if mode == "both" else (mode,)
+    failures = sum(run_mode(m) for m in modes)
+    print(f"total failures: {failures}")
     return 1 if failures else 0
 
 

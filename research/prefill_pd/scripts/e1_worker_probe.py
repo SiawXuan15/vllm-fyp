@@ -8,6 +8,15 @@ one JSON line per ``LlamaForCausalLM`` forward pass to
 ``$E1_PROBE_DIR/<label>-<pid>.jsonl``. The extension class adds no worker
 methods, so no RPC surface is exposed. The hooks never modify inputs or
 outputs. Do not load this module in performance benchmarks.
+
+Module hooks are registered unless ``E1_PROBE_MODULES=0``. A compiled worker
+must disable them: Dynamo may try to trace their side effects while
+compiling, and compiled code and CUDA graph replay do not run per-layer hooks,
+so their records would be incomplete. ``E1_PROBE_STEPS=1`` additionally
+wraps ``Worker.execute_model``, outside the compiled model, and appends one
+``{"kind": "step"}`` record per scheduler step with its scheduled token count,
+plus one ``{"kind": "exec"}`` record with the worker's resolved execution mode.
+Module records keep their original format (no ``kind`` key).
 """
 
 import json
@@ -18,6 +27,8 @@ import torch.nn.modules.module as nn_module
 
 _OUT_DIR = os.environ.get("E1_PROBE_DIR")
 _LABEL = os.environ.get("E1_PROBE_LABEL", "worker")
+_MODULES = os.environ.get("E1_PROBE_MODULES", "1") != "0"
+_STEPS = os.environ.get("E1_PROBE_STEPS", "0") == "1"
 
 
 class E1Probe:
@@ -125,6 +136,56 @@ def _post_hook(module, args, output):
         _recorder.model_end()
 
 
+def exec_record(vllm_config) -> dict:
+    """The execution mode the worker actually resolved."""
+    compilation = vllm_config.compilation_config
+    return {
+        "kind": "exec",
+        "t0": time.time(),
+        "enforce_eager": bool(vllm_config.model_config.enforce_eager),
+        "compilation_mode": getattr(compilation.mode, "name", str(compilation.mode)),
+        "cudagraph_mode": getattr(
+            compilation.cudagraph_mode, "name", str(compilation.cudagraph_mode)
+        ),
+        "hybrid_prefill_chunk_size": int(vllm_config.get_hybrid_prefill_chunk_size()),
+    }
+
+
+def install_step_recorder(worker_cls) -> None:
+    """Record every scheduler step of ``worker_cls.execute_model``.
+
+    The wrapper only reads ``scheduler_output`` and returns the original
+    result unchanged. Steps without scheduled tokens are recorded too.
+    """
+    original = worker_cls.execute_model
+    state = {"exec_written": False}
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        if not state["exec_written"]:
+            state["exec_written"] = True
+            _recorder._write(exec_record(self.vllm_config))
+        t0 = time.time()
+        output = original(self, scheduler_output, *args, **kwargs)
+        _recorder._write(
+            {
+                "kind": "step",
+                "t0": t0,
+                "t1": time.time(),
+                "tokens": int(scheduler_output.total_num_scheduled_tokens),
+                "requests": len(scheduler_output.num_scheduled_tokens),
+            }
+        )
+        return output
+
+    execute_model.__wrapped__ = original
+    worker_cls.execute_model = execute_model
+
+
 if _OUT_DIR:
-    nn_module.register_module_forward_pre_hook(_pre_hook)
-    nn_module.register_module_forward_hook(_post_hook)
+    if _MODULES:
+        nn_module.register_module_forward_pre_hook(_pre_hook)
+        nn_module.register_module_forward_hook(_post_hook)
+    if _STEPS:
+        from vllm.v1.worker.gpu_worker import Worker
+
+        install_step_recorder(Worker)
