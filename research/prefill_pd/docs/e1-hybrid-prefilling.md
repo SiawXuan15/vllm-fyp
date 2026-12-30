@@ -1621,6 +1621,106 @@ once, must take fewer graphs than layers and none after warm-up (on CPU: 2
 graphs, 32 op nodes each, 0 later). The inner `SiluAndMul` compile runs only
 on the GPU (Inductor), so that part of the check is GPU-only.
 
+### Standalone memory gates: caching-allocator model (job 26642143)
+
+Job 26642143 completed all 17 cases, and every numerical, structure,
+recompile, multilayer, CUDA-graph and execution gate passed. Five original
+memory gates failed, all comparing a measured peak with the theoretical
+formula (`predicted_peaks` in `validate-e1-mlp.py`, unchanged):
+
+| n | original gate | measured | formula | difference |
+| --- | --- | --- | --- | --- |
+| 4095 | `eager_opc_matches_balanced_prediction` | 352,321,536 | 352,235,520 | 86,016 |
+| 4095 | `eager_opc_not_above_fixed_chunk_prediction` | 352,321,536 | 352,235,520 | 86,016 |
+| 4608 | `eager_opc_matches_balanced_prediction` | 236,978,176 | 235,929,600 | 1,048,576 |
+| 8193 | `eager_opc_matches_balanced_prediction` | 302,706,688 | 302,026,752 | 679,936 |
+| 8209 | `eager_opc_matches_balanced_prediction` | 303,009,792 | 302,673,920 | 335,872 |
+
+The fifth failure, the fixed-chunk gate at 4095, is inferred: at n <= C the
+fixed-chunk prediction equals the balanced one. Confirm it from `result.json`.
+
+Cause: the formula models only the allocator's 512-byte rounding. PyTorch's
+caching allocator also rounds a new segment above 10 MiB up to 2 MiB, and
+splits a large block only when more than 1 MiB is left over. Otherwise it
+hands out the whole block, and `max_memory_allocated` counts all of it. The
+measurement empties the cache before each call, so every tensor gets a fresh
+segment, and later chunks reuse those segments, extra bytes included. The
+difference is therefore 0 whenever every tensor is a multiple of 2 MiB (for
+example n = 4096 or 8192), and otherwise at most 1 MiB per large tensor live
+at the peak. Eager and compiled chunked peaks are equal at every size because
+both run the same op body.
+
+Rules verified against PyTorch 2.14.0. The wheel's `torch.version.git_version`
+is `08187d9e0fba026dc8217405802ab5381dc88d90`; at that commit and at tag
+v2.14.0 (`2b3ec348`), `c10/cuda/CUDACachingAllocator.cpp`,
+`c10/core/AllocatorConfig.h` and `.cpp` are identical. The installed header
+differs only by a packaging guard. The NSCC runs report `2.14.0+cu126`; the
+CUDA variant does not change these files.
+
+| Rule | Source (2.14.0) |
+| --- | --- |
+| 512-byte rounding | `CUDACachingAllocator.cpp:3060-3072` |
+| segment size: <= 1 MiB: 2 MiB; < 10 MiB: 20 MiB; else 2 MiB multiple | `:3695-3703`, `AllocatorConfig.h:16-25, 339` |
+| split: small pool >= 512 left; large pool > 1 MiB left | `:3675-3693` |
+| best fit | `:3714` |
+| allocated bytes count the block after the split decision | `:2162` |
+| defaults: no expandable segments, unlimited max split size | `AllocatorConfig.h:341, 352` |
+
+`scripts/e1_alloc_model.py` replays the reference and op-body allocation
+sequence under these rules. It reproduces all nine measured eager chunked
+peaks exactly, the five that passed and the four that failed, and an
+independent closed-form oracle agrees for every n from 366 to 12,299.
+
+Gates from now on (`validate-e1-op.py`); the theoretical formula is still
+computed and reported (`predicted_balanced`, `predicted_fixed_chunk`,
+`theoretical_slack`) but no longer gates:
+
+- `memory:allocator_config_default`: no `PYTORCH_ALLOC_CONF`,
+  `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_HIP_ALLOC_CONF`, and the native
+  backend; the model applies only then;
+- `memory:eager_reference_matches_allocator_model` and
+  `memory:eager_opc_matches_allocator_model`: exact equality, with the free
+  cached blocks recorded before each call (`torch.cuda.memory_snapshot`)
+  seeded into the model;
+- `memory:eager_opc_slack_within_split_bound`: 0 <= measured - formula <=
+  1 MiB per large live tensor, from the split rule alone;
+- `memory:eager_opc_not_above_fixed_chunk_allocator_model`, and the unchanged
+  `memory:compiled_opc_below_compiled_op0`.
+
+The theoretical-to-allocator change comes from the allocator's source, not
+from the observed differences; there is no tolerance. Compiled peaks depend
+on Inductor's buffer planning and are not modelled.
+
+Reanalysis of job 26642143, read-only and CPU-only, without a GPU run:
+`analysis/reanalyze_op_memory.py` copies the original memory gates verbatim
+and adds `retro:*` gates on the recorded measured values. Its outputs are
+`reanalysis.json`, `memory_cases.csv`, `memory_savings.csv` and `report.md`.
+Measured savings, which are ratios of measured peaks, are reported apart from
+theoretical savings, which are predictions. It refuses to write inside the
+result's directory and checks that the input is unchanged.
+
+The reanalysis does not turn job 26642143 into a passed run. That job
+failed: its five failed memory gates stand, and its exit status 1 is derived
+from `all_failures` in `result.json`. `report.md` states that first, then the
+separate retrospective result. `reanalysis.json` keeps them apart as
+`original_job` and `summary.retrospective_status`, and lists verified
+allocator behaviour (`verified`) separately from assumptions about the
+original NSCC environment (`assumptions`). The script runs under
+`python -I` and imports neither torch nor vLLM.
+
+Allocator settings: evidence and assumptions.
+
+- Verified: vLLM does not set any allocator variable; it only reads them
+  (`vllm/device_allocator/alloc_conf.py`). The research scripts set none.
+- Verified by the measurements: expandable segments would remove every
+  difference (the split threshold becomes 512 bytes), so the four measured
+  differences exclude it. The reanalysis reports this per case.
+- Not recorded by job 26642143, so assumed: the environment from
+  `activate-build.sh` and `b0.env` set no allocator variable; no reusable free
+  cached block existed at each call; `roundup_power2_divisions`,
+  `max_split_size_mb` and garbage collection were off (not modelled). Future
+  runs record the settings and the free blocks, and gate the settings.
+
 ### Gate categories and frozen thresholds
 
 `validate-e1-op.py` writes `failures_by_category`, keeping memory gates
@@ -1667,6 +1767,12 @@ memory study is supplementary and exploratory.
 - `tests/run_compiled_regression.py`: the compiled analyzer passes a clean
   synthesized result and fails each injected fault with exactly the expected
   gates.
+- `tests/run_alloc_model_regression.py`: each allocator rule at its
+  boundaries; the nine measured sizes; n = 1..12,299 against an independent
+  oracle and invariants (difference >= 0 and within the split bound, none at
+  2 MiB-aligned sizes, none with expandable segments); the reanalysis
+  (refusals, unchanged input, missing data inconclusive, an extra 512 bytes
+  fails); the validator's new memory gates.
 - `tests/run_memory_budget_regression.py`: the memory summary, OOM
   classification, unavailable values and fail-closed missing runs.
 - `validate-e1-op.py --smoke`: two small shapes on CPU with `aot_eager`, each

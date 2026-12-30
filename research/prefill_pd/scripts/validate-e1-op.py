@@ -19,7 +19,9 @@ as compiled B0 and E1-off), ``op0`` (the op without chunking, E1-op) and
 * CUDA graphs: capture and replay of the compiled op at sizes up to the
   default capture limit of the frozen configuration (128); replay never runs
   the op body and matches a direct call bitwise.
-* memory: incremental peaks against the balanced and fixed-chunk predictions.
+* memory: measured incremental peaks, gated exactly against the caching
+  allocator model in e1_alloc_model.py (default allocator settings, checked);
+  the theoretical formula of validate-e1-mlp.py is reported alongside.
 * multilayer: 32 op MLPs with distinct layer names compiled once, as one
   model; the layers must not need their own graphs or recompile later.
 
@@ -51,6 +53,12 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("e1_mlp", HERE / "validate-e1-mlp.py")
 MLP = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(MLP)
+
+_alloc_spec = importlib.util.spec_from_file_location(
+    "e1_alloc_model", HERE / "e1_alloc_model.py"
+)
+alloc = importlib.util.module_from_spec(_alloc_spec)
+_alloc_spec.loader.exec_module(alloc)
 
 SHAPES = MLP.SHAPES
 CAPTURE_LIMIT = 128
@@ -445,56 +453,141 @@ def cudagraph_phase(report, compiled_opc, opc, hidden):
     report["cudagraphs"] = results
 
 
-def peak_bytes(fn, x):
+ALLOC_CONF_ENV_VARS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
+
+
+def allocator_config() -> dict:
+    """The allocator settings the exact memory model assumes (default)."""
+    import torch
+
+    env = {k: os.environ.get(k) for k in ALLOC_CONF_ENV_VARS}
+    backend = torch.cuda.get_allocator_backend()
+    return dict(
+        env=env,
+        backend=backend,
+        default=backend == "native" and not any(env.values()),
+    )
+
+
+def free_cached_blocks() -> list[tuple[int, bool]]:
+    """Inactive cached blocks the call could reuse, as (size, small pool)."""
+    import torch
+
+    return [
+        (b["size"], seg["segment_type"] == "small")
+        for seg in torch.cuda.memory_snapshot()
+        for b in seg["blocks"]
+        if b["state"] == "inactive"
+    ]
+
+
+def peak_bytes(fn, x) -> dict:
     import torch
 
     torch.accelerator.synchronize()
     torch.accelerator.empty_cache()
     torch.accelerator.reset_peak_memory_stats()
     base = torch.accelerator.memory_allocated()
+    free = free_cached_blocks()
     y = fn(x)
     torch.accelerator.synchronize()
     peak = torch.accelerator.max_memory_allocated() - base
     del y
-    return peak
+    return dict(peak=peak, free_cached_blocks=free)
 
 
 def memory_phase(record, eager_mods, compiled, x, hidden, intermediate, chunk):
+    """Measured peaks; exact gates against the allocator model.
+
+    ``predicted_balanced`` / ``predicted_fixed_chunk`` keep the theoretical
+    tensor-bytes formula of validate-e1-mlp.py (512-byte rounding only),
+    reported, not gated: it omits the allocator's unsplit-block slack (NSCC
+    job 26642143). Compiled peaks depend on Inductor's buffer planning and
+    are not modelled.
+    """
     from vllm.model_executor.models.llama import hybrid_prefill_chunk_bounds
 
     n = x.shape[0]
-    largest = max(e - s for s, e in hybrid_prefill_chunk_bounds(n, chunk))
+    bounds = hybrid_prefill_chunk_bounds(n, chunk)
+    largest = max(e - s for s, e in bounds)
     balanced = MLP.predicted_peaks(n, hidden, intermediate, largest)
     fixed = MLP.predicted_peaks(n, hidden, intermediate, chunk)
     ref, _, opc = eager_mods
-    measured = {
+    runs = {
         "eager_reference": peak_bytes(ref, x),
         "eager_opc": peak_bytes(opc, x),
         "compiled_reference": peak_bytes(compiled[0], x),
         "compiled_op0": peak_bytes(compiled[1], x),
         "compiled_opc": peak_bytes(compiled[2], x),
     }
-    want = balanced["allocator_rounded"]
-    fixed_chunked = fixed["allocator_rounded"]["chunked"]
+    measured = {k: v["peak"] for k, v in runs.items()}
+    config = allocator_config()
+
+    def model(path_bounds, free):
+        return alloc.predict_peak(
+            n, hidden, intermediate, path_bounds, free_blocks=free
+        )
+
+    whole = [(0, n)]
+    model_pred = {
+        "eager_reference": model(whole, runs["eager_reference"]["free_cached_blocks"]),
+        "eager_opc": model(bounds, runs["eager_opc"]["free_cached_blocks"]),
+        "eager_fixed_chunk": model(
+            alloc.fixed_bounds(n, chunk), runs["eager_opc"]["free_cached_blocks"]
+        ),
+    }
+    theoretical = balanced["allocator_rounded"]
     record["memory"] = dict(
         measured=measured,
+        free_cached_blocks={k: v["free_cached_blocks"] for k, v in runs.items()},
+        allocator_config=config,
         predicted_balanced=balanced,
         predicted_fixed_chunk=fixed,
+        predicted_allocator_model={k: v["peak"] for k, v in model_pred.items()},
+        allocator_model_detail=model_pred,
+        theoretical_slack=dict(
+            eager_reference=measured["eager_reference"] - theoretical["reference"],
+            eager_opc=measured["eager_opc"] - theoretical["chunked"],
+        ),
         largest_chunk=largest,
-        eager_reduction_vs_reference=1
-        - measured["eager_opc"] / measured["eager_reference"],
-        compiled_reduction_vs_reference=1
-        - measured["compiled_opc"] / measured["compiled_reference"],
+        measured_savings=dict(
+            eager_opc_vs_reference=1
+            - measured["eager_opc"] / measured["eager_reference"],
+            compiled_opc_vs_reference=1
+            - measured["compiled_opc"] / measured["compiled_reference"],
+            compiled_opc_vs_op0=1 - measured["compiled_opc"] / measured["compiled_op0"],
+        ),
+        theoretical_savings=dict(
+            balanced_vs_reference=1 - theoretical["chunked"] / theoretical["reference"]
+        ),
+    )
+    gate(record, "memory:allocator_config_default", config["default"], **config)
+    for key in ("eager_reference", "eager_opc"):
+        gate(
+            record,
+            f"memory:{key}_matches_allocator_model",
+            measured[key] == model_pred[key]["peak"],
+            measured=measured[key],
+            predicted=model_pred[key]["peak"],
+        )
+    slack = measured["eager_opc"] - theoretical["chunked"]
+    gate(
+        record,
+        "memory:eager_opc_slack_within_split_bound",
+        0 <= slack <= model_pred["eager_opc"]["split_slack_bound"],
+        slack=slack,
+        bound=model_pred["eager_opc"]["split_slack_bound"],
     )
     gate(
         record,
-        "memory:eager_opc_matches_balanced_prediction",
-        measured["eager_opc"] == want["chunked"],
+        "memory:eager_opc_not_above_fixed_chunk_allocator_model",
+        measured["eager_opc"] <= model_pred["eager_fixed_chunk"]["peak"],
         measured=measured["eager_opc"],
-        predicted=want["chunked"],
-    )
-    record["memory"]["compiled_opc_reduction_vs_op0"] = (
-        1 - measured["compiled_opc"] / measured["compiled_op0"]
+        fixed=model_pred["eager_fixed_chunk"]["peak"],
     )
     if n > chunk:
         gate(
@@ -504,13 +597,6 @@ def memory_phase(record, eager_mods, compiled, x, hidden, intermediate, chunk):
             opc=measured["compiled_opc"],
             op0=measured["compiled_op0"],
         )
-    gate(
-        record,
-        "memory:eager_opc_not_above_fixed_chunk_prediction",
-        measured["eager_opc"] <= fixed_chunked,
-        measured=measured["eager_opc"],
-        fixed=fixed_chunked,
-    )
 
 
 def execution_error(record, name, e):
