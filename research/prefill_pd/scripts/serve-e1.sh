@@ -19,7 +19,8 @@
 #     mode only) or op (compiled mode only: the prefill worker runs every
 #     LlamaMLP as an opaque custom op with balanced chunks of at most
 #     E1_PREFILL_CHUNK_SIZE rows; 0 inserts the op without chunking). In
-#     compiled mode with impl eager the chunk size must be 0 (E1-off).
+#     compiled mode with impl eager the prefill chunk size must be 0 (E1-off).
+#     Decode and proxy always run with chunk 0 and no op, whatever they inherit.
 #   E1_PROXY: toy (default; upstream toy proxy) or research (E1_RESEARCH_PROXY,
 #     the corrected B0 research proxy, verified by the caller).
 #   E1_SERVED_MODEL_NAME (default e1-pdd).
@@ -44,9 +45,13 @@ IMPL=${E1_PREFILL_IMPL:-eager}
 if [[ $IMPL == op && $EXEC_MODE != compiled ]]; then
     echo 'E1_PREFILL_IMPL=op requires E1_EXEC_MODE=compiled' >&2; exit 1
 fi
-if [[ $EXEC_MODE == compiled && $IMPL == eager && $E1_PREFILL_CHUNK_SIZE != 0 ]]; then
+# Only the prefill worker can run hybrid prefilling; decode and proxy ignore
+# the chunk size and implementation they inherit (forced off below).
+if [[ ${1:-} == prefill && $EXEC_MODE == compiled && $IMPL == eager \
+      && $E1_PREFILL_CHUNK_SIZE != 0 ]]; then
     echo 'Compiled mode chunks only with E1_PREFILL_IMPL=op' >&2; exit 1
 fi
+[[ ${1:-} == prefill ]] || IMPL=none
 PROXY=${E1_PROXY:-toy}
 [[ $PROXY == toy || $PROXY == research ]] || {
     echo "Invalid E1_PROXY: $PROXY (toy|research)" >&2; exit 1; }
@@ -96,6 +101,7 @@ case "$role" in
   decode) port=$DECODE_PORT; side=5611; kv_role=kv_consumer; chunk=0
     util=$GPU_MEMORY_UTILIZATION ;;
   proxy)
+    unset VLLM_HYBRID_PREFILL_IMPL VLLM_HYBRID_PREFILL_CHUNK_SIZE
     launch_record proxy null 0 ""
     if [[ $PROXY == research ]]; then
         : "${E1_RESEARCH_PROXY:?Set E1_RESEARCH_PROXY to the verified research proxy}"
@@ -114,9 +120,9 @@ esac
 : "${E1_GPU:?Set E1_GPU to one PBS-assigned CUDA device}"
 export CUDA_VISIBLE_DEVICES=$E1_GPU VLLM_NIXL_SIDE_CHANNEL_PORT=$side
 export VLLM_HYBRID_PREFILL_CHUNK_SIZE=$chunk
-if [[ $EXEC_MODE == compiled ]]; then
-    unset VLLM_HYBRID_PREFILL_IMPL
-    if [[ $role == prefill && $IMPL == op ]]; then export VLLM_HYBRID_PREFILL_IMPL=op; fi
+unset VLLM_HYBRID_PREFILL_IMPL
+if [[ $EXEC_MODE == compiled && $role == prefill && $IMPL == op ]]; then
+    export VLLM_HYBRID_PREFILL_IMPL=op
 fi
 eager=(--enforce-eager)
 if [[ $EXEC_MODE == mixed && $role == decode ]]; then eager=(); fi

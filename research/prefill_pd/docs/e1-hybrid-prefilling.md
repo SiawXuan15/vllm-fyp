@@ -1777,6 +1777,19 @@ memory study is supplementary and exploratory.
   classification, unavailable values and fail-closed missing runs.
 - `validate-e1-op.py --smoke`: two small shapes on CPU with `aot_eager`, each
   in its own process.
+- `tests/run_launch_matrix_regression.py`: runs `validate-e1-pdd.pbs` (eager
+  and mixed, 14 launches each) and `validate-e1-compiled.pbs` (18 launches)
+  through the real `serve-e1.sh`, with stub GPU tools, servers and clients.
+  It checks each launch's execution mode, hybrid-prefill implementation and
+  chunk size per role, probe settings, compile caches and proxy. It also
+  checks that invalid prefill settings are refused, and that decode and
+  proxy ignore inherited `VLLM_HYBRID_PREFILL_*` and `E1_PREFILL_CHUNK_SIZE`.
+  `--serve-e1 PATH` runs another launcher; with the one at `09742bd9` the
+  compiled job loses `on/decode` and `on/proxy` ("Compiled mode chunks only
+  with E1_PREFILL_IMPL=op"), because the jobs pass the session's chunk size
+  to every role. On bash < 4.4 (macOS) the jobs end with a known
+  empty-array error after their last session; the test tolerates exactly
+  that and checks everything else.
 
 ### Remaining risks
 
