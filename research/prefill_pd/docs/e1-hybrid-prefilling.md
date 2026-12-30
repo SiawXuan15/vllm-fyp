@@ -1580,11 +1580,54 @@ savings are measured independently by `validate-e1-op.pbs`, which compares
 compiled op-without-chunking against compiled op-with-chunking peaks and gates
 that chunking lowers the peak whenever n > C.
 
+### Standalone validator: recompile-limit failure and isolation
+
+The first `validate-e1-op.pbs` run (NSCC job 26633348) stopped with
+`FailOnRecompileLimitHit` (limit 8) before any actual-shape result. Cause,
+reproduced on CPU by `run_op_regression.py`:
+
+- `torch.compile(module)` compiles `LlamaMLP.forward`, one code object shared
+  by every instance. Dynamo guards each cache entry on the instance's
+  attributes (the layer name, the op flag), so each module needs its own
+  entries, and all of them count against one limit of 8.
+- The small shape compiled 2 entries for each of ref, op0 and opc (a size-1
+  specialization and a dynamic graph). The actual shape's ref and op0 took the
+  7th and 8th, and opc failed on its guard
+  `self.hybrid_prefill_layer_name == 'h4096c.op0'`. All nine actual-shape
+  cases then failed before any memory, recompile or CUDA-graph phase.
+
+Fix, without raising the limit or dropping `fullgraph=True`:
+
+- each shape runs in a fresh process (`--shape-index`, internal), with 6
+  entries per process; the parent merges the reports and records each
+  process's exit code, PID and recompile limit, gated at the default 8;
+- a case that raises is an execution failure (`case_completed`), its later
+  phases are marked untested, and if any case failed the shape's structure,
+  recompile, multilayer and CUDA-graph phases are untested rather than run on
+  partial state; a crashed shape process is `shape_process_completed`;
+- `coverage` in `result.json` lists completed, failed and untested cases and
+  phases, so an untested gate is never read as a pass.
+
+Real model: this does not carry over to serving. vLLM compiles
+`LlamaModel.forward` once with `fullgraph=True` and drops Dynamo guards
+(`vllm/compilation/wrapper.py:125-145`), and every decoder layer's MLP is
+inlined into that one frame, where layer names are constants. The inner
+`SiluAndMul` compile (`custom_op.py:259-264`) is a staticmethod
+(`activation.py:140-141`) shared by all 32 layers without `self` guards, and
+each layer's Inductor backend wrapper compares equal to the others
+(`torch/__init__.py:2854`), so they do not force backend-mismatch recompiles.
+The new multilayer phase checks this: 32 op layers with distinct names, compiled
+once, must take fewer graphs than layers and none after warm-up (on CPU: 2
+graphs, 32 op nodes each, 0 later). The inner `SiluAndMul` compile runs only
+on the GPU (Inductor), so that part of the check is GPU-only.
+
 ### Gate categories and frozen thresholds
 
 `validate-e1-op.py` writes `failures_by_category`, keeping memory gates
 (`memory:*`) apart from numerical correctness gates (bitwise equalities, input
-preservation and accuracy) and from structure, recompile and CUDA-graph gates.
+preservation and accuracy), from structure, recompile, multilayer and
+CUDA-graph gates, and from execution failures (a phase or process that did
+not complete).
 A memory gate failing says nothing about numerical correctness, and the
 reverse. The accuracy thresholds are imported from `validate-e1-mlp.py`, frozen
 before any compiled GPU run and recorded in the report; they are not to be
@@ -1626,7 +1669,8 @@ memory study is supplementary and exploratory.
   gates.
 - `tests/run_memory_budget_regression.py`: the memory summary, OOM
   classification, unavailable values and fail-closed missing runs.
-- `validate-e1-op.py --smoke`: the small shape on CPU with `aot_eager`.
+- `validate-e1-op.py --smoke`: two small shapes on CPU with `aot_eager`, each
+  in its own process.
 
 ### Remaining risks
 

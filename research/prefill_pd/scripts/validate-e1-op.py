@@ -20,9 +20,18 @@ as compiled B0 and E1-off), ``op0`` (the op without chunking, E1-op) and
   default capture limit of the frozen configuration (128); replay never runs
   the op body and matches a direct call bitwise.
 * memory: incremental peaks against the balanced and fixed-chunk predictions.
+* multilayer: 32 op MLPs with distinct layer names compiled once, as one
+  model; the layers must not need their own graphs or recompile later.
+
+Each shape runs in its own fresh process, because every LlamaMLP instance
+shares one Dynamo cache keyed on ``LlamaMLP.forward`` and guarded on instance
+attributes such as the layer name: in one process the second shape exhausted
+the default recompile limit of 8 (NSCC job 26633348). The default limit and
+fullgraph=True are kept. A phase that raises is an execution failure, and
+phases after it are reported as untested, never as passed.
 
 Thresholds come from validate-e1-mlp.py and are not changed here. Exits 1 on
-any gating failure. ``--smoke`` runs the small shape on CPU with the
+any gating failure. ``--smoke`` runs two small shapes on CPU with the
 aot_eager backend (no CUDA graphs or memory), to test this script itself.
 """
 
@@ -30,9 +39,12 @@ import argparse
 import importlib.util
 import json
 import math
+import os
+import subprocess
 import sys
 import tempfile
 import traceback
+from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -43,6 +55,18 @@ _spec.loader.exec_module(MLP)
 SHAPES = MLP.SHAPES
 CAPTURE_LIMIT = 128
 CUDAGRAPH_SIZES = (1, 8, CAPTURE_LIMIT)
+# Two small CPU shapes, so --smoke also exercises per-shape process isolation.
+SMOKE_SHAPES = (SHAPES[0], (32, 96, 8))
+MULTILAYER_LAYERS = 32  # Llama-3.1-8B decoder layers
+DEFAULT_RECOMPILE_LIMIT = 8
+CASE_PHASES = ("eager", "compiled", "memory")
+SHAPE_PHASES = ("structure", "recompile", "multilayer", "cudagraph")
+EXECUTION_GATES = (
+    "case_completed",
+    "phase_completed",
+    "all_cases_completed",
+    "shape_process_completed",
+)
 
 
 def token_counts(c: int) -> list[int]:
@@ -261,6 +285,107 @@ def recompile_phase(report, compiled, hidden, chunk, smoke):
     report["recompile"] = rec
 
 
+def multilayer_phase(report, hidden, intermediate, chunk, device, backend, cfg, smoke):
+    """32 op MLPs with distinct layer names, compiled once as a model would be.
+
+    Every layer's name is a constant inside one traced frame, so the layers
+    must not need their own graphs, and new row counts after warm-up must not
+    compile again (including SiluAndMul inside the op bodies).
+    """
+    import torch
+    from torch._dynamo.utils import counters
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.llama import LlamaMLP
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    rec = {"gates": {}, "failures": []}
+    report["multilayer"] = rec
+    torch.manual_seed(1)
+    with (
+        set_current_vllm_config(cfg),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(device),
+    ):
+        layers = torch.nn.ModuleList(
+            LlamaMLP(
+                hidden,
+                intermediate,
+                "silu",
+                prefix=f"ml{hidden}.layers.{i}.mlp",
+                hybrid_prefill_chunk_size=chunk,
+                hybrid_prefill_impl="op",
+            )
+            for i in range(MULTILAYER_LAYERS)
+        )
+        for layer in layers:
+            layer.gate_up_proj.weight.normal_(std=1 / math.sqrt(hidden))
+            layer.down_proj.weight.normal_(std=1 / math.sqrt(intermediate))
+
+    class Stack(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = layers
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    stack = Stack()
+    graphs: dict[str, list] = {}
+    compiled = compile_module(stack, backend, graphs, "stack")
+
+    def make(n):
+        if smoke:
+            return torch.randn(n, hidden, dtype=torch.bfloat16)
+        return MLP.make_input(n, hidden)
+
+    def bodies(x):
+        for layer in layers:
+            x = layer.hybrid_prefill_forward(x)
+        return x
+
+    warm = (1, 2)
+    later = sorted({3, chunk + 1, 2 * chunk + 5})
+    start = counters["stats"]["unique_graphs"]
+    with torch.inference_mode():
+        for n in warm:
+            compiled(make(n))
+        warm_graphs = counters["stats"]["unique_graphs"] - start
+        before = counters["stats"]["unique_graphs"]
+        same = []
+        for n in later:
+            x = make(n)
+            same.append(MLP.bitwise_equal(compiled(x), bodies(x)))
+        new = counters["stats"]["unique_graphs"] - before
+    ops = [
+        sum(t.startswith("vllm.llama_hybrid_prefill_mlp") for t in g)
+        for g in graphs.get("stack", [])
+    ]
+    gate(
+        rec,
+        "multilayer:graphs_not_per_layer",
+        0 < warm_graphs < MULTILAYER_LAYERS,
+        warm_up_graphs=warm_graphs,
+        layers=MULTILAYER_LAYERS,
+    )
+    gate(
+        rec,
+        "multilayer:one_op_node_per_layer",
+        bool(ops) and all(k == MULTILAYER_LAYERS for k in ops),
+        op_nodes=ops,
+    )
+    gate(
+        rec,
+        "multilayer:no_recompile_after_warm_up",
+        new == 0,
+        new_graphs=new,
+        sizes=later,
+    )
+    gate(rec, "multilayer:bitwise_equal_op_bodies", all(same))
+
+
 def cudagraph_phase(report, compiled_opc, opc, hidden):
     """Capture the compiled op at each size; replay must not run the op body."""
     import torch
@@ -388,6 +513,36 @@ def memory_phase(record, eager_mods, compiled, x, hidden, intermediate, chunk):
     )
 
 
+def execution_error(record, name, e):
+    gate(
+        record,
+        name,
+        False,
+        error=f"{type(e).__name__}: {e}",
+        trace=traceback.format_exc(),
+    )
+
+
+def eager_step(rec, mods, x, chunk):
+    rec["bounds"] = eager_phase(rec, mods, x, chunk)
+
+
+def run_case(rec, steps):
+    """Run a case's phases in order; an exception leaves later phases untested."""
+    phases = rec["phases"] = {name: "untested" for name, _ in steps}
+    for name, fn in steps:
+        try:
+            fn()
+        except Exception as e:
+            phases[name] = "execution_error"
+            execution_error(rec, "case_completed", e)
+            break
+        phases[name] = "completed"
+    rec["status"] = (
+        "execution_error" if "execution_error" in phases.values() else "completed"
+    )
+
+
 def run_shape(report, shape, device, backend, smoke, save):
     import torch
 
@@ -416,56 +571,97 @@ def run_shape(report, shape, device, backend, smoke, save):
         compile_module(m, backend, graphs, k)
         for m, k in zip(comp_mods, ("ref", "op0", "opc"))
     ]
-    shape_report = {"cases": {}, "graphs": graphs}
+    shape_report = {"cases": {}, "graphs": graphs, "phases": {}}
     report["shapes"][f"{hidden}/{intermediate}/{chunk}"] = shape_report
+    measure_memory = not smoke and hidden == SHAPES[-1][0]
     with torch.inference_mode():
         for n in token_counts(chunk):
             rec = {"gates": {}, "failures": []}
             shape_report["cases"][str(n)] = rec
-            try:
-                x = (
-                    MLP.make_input(n, hidden)
-                    if not smoke
-                    else torch.randn(n, hidden, dtype=torch.bfloat16)
+            x = (
+                MLP.make_input(n, hidden)
+                if not smoke
+                else torch.randn(n, hidden, dtype=torch.bfloat16)
+            )
+            steps = [
+                ("eager", partial(eager_step, rec, eager_mods, x, chunk)),
+                (
+                    "compiled",
+                    partial(compiled_phase, rec, comp_mods, compiled, x, chunk),
+                ),
+            ]
+            if measure_memory:
+                memory = partial(
+                    memory_phase, rec, eager_mods, compiled, x, hidden, intermediate
                 )
-                rec["bounds"] = eager_phase(rec, eager_mods, x, chunk)
-                compiled_phase(rec, comp_mods, compiled, x, chunk)
-                if not smoke and hidden == SHAPES[-1][0]:
-                    memory_phase(
-                        rec, eager_mods, compiled, x, hidden, intermediate, chunk
-                    )
-            except Exception as e:
-                gate(
-                    rec,
-                    "case_completed",
-                    False,
-                    error=f"{type(e).__name__}: {e}",
-                    trace=traceback.format_exc(),
-                )
+                steps.append(("memory", partial(memory, chunk)))
+            run_case(rec, steps)
             save()
-        op_graphs = [t for g in graphs.get("opc", []) for t in g]
-        structure = {"gates": {}, "failures": []}
-        gate(
-            structure,
-            "compiled:op_is_one_opaque_node",
-            bool(op_graphs)
-            and all(
-                sum(t.startswith("vllm.llama_hybrid_prefill_mlp") for t in g) == 1
-                and not any("mm" in t or "linear" in t for t in g)
-                for g in graphs["opc"]
-            ),
-            graphs=len(graphs.get("opc", [])),
-        )
-        gate(
-            structure,
-            "compiled:reference_has_no_op",
-            not any("hybrid_prefill" in t for g in graphs.get("ref", []) for t in g),
-        )
-        shape_report["structure"] = structure
-        recompile_phase(shape_report, compiled, hidden, chunk, smoke)
         shape_report["graph_counts"] = {k: len(v) for k, v in graphs.items()}
+
+        def structure_phase():
+            op_graphs = [t for g in graphs.get("opc", []) for t in g]
+            structure = {"gates": {}, "failures": []}
+            shape_report["structure"] = structure
+            gate(
+                structure,
+                "compiled:op_is_one_opaque_node",
+                bool(op_graphs)
+                and all(
+                    sum(t.startswith("vllm.llama_hybrid_prefill_mlp") for t in g) == 1
+                    and not any("mm" in t or "linear" in t for t in g)
+                    for g in graphs["opc"]
+                ),
+                graphs=len(graphs.get("opc", [])),
+            )
+            gate(
+                structure,
+                "compiled:reference_has_no_op",
+                bool(graphs.get("ref"))
+                and not any("hybrid_prefill" in t for g in graphs["ref"] for t in g),
+            )
+
+        phases = {
+            "structure": structure_phase,
+            "recompile": lambda: recompile_phase(
+                shape_report, compiled, hidden, chunk, smoke
+            ),
+            "multilayer": lambda: multilayer_phase(
+                shape_report,
+                hidden,
+                intermediate,
+                chunk,
+                device,
+                backend,
+                compiled_cfg,
+                smoke,
+            ),
+        }
         if not smoke and hidden == SHAPES[-1][0]:
-            cudagraph_phase(shape_report, compiled[2], comp_mods[2], hidden)
+            phases["cudagraph"] = lambda: cudagraph_phase(
+                shape_report, compiled[2], comp_mods[2], hidden
+            )
+        errored = [
+            n for n, c in shape_report["cases"].items() if c["status"] != "completed"
+        ]
+        if errored:
+            execution = {"gates": {}, "failures": []}
+            shape_report["execution"] = execution
+            gate(execution, "all_cases_completed", False, errored_cases=errored)
+            for name in phases:
+                shape_report["phases"][name] = "untested"
+        else:
+            for name, fn in phases.items():
+                try:
+                    fn()
+                    shape_report["phases"][name] = "completed"
+                except Exception as e:
+                    shape_report["phases"][name] = "execution_error"
+                    execution_error(
+                        shape_report.setdefault(name, {"gates": {}, "failures": []}),
+                        "phase_completed",
+                        e,
+                    )
     save()
 
 
@@ -475,97 +671,130 @@ def failures(report) -> list[str]:
         out += [
             f"{key}/{n}/{f}" for n, c in shape["cases"].items() for f in c["failures"]
         ]
-        out += [
-            f"{key}/structure/{f}"
-            for f in shape.get("structure", {}).get("failures", [])
-        ]
-        out += [
-            f"{key}/recompile/{f}"
-            for f in shape.get("recompile", {}).get("failures", [])
-        ]
+        for section in ("execution", "structure", "recompile", "multilayer"):
+            out += [
+                f"{key}/{section}/{f}"
+                for f in shape.get(section, {}).get("failures", [])
+            ]
         out += [
             f"{key}/cudagraph{n}/{f}"
             for n, c in shape.get("cudagraphs", {}).items()
+            if isinstance(c, dict) and "failures" in c
             for f in c["failures"]
+        ]
+        out += [
+            f"{key}/cudagraph/{f}"
+            for f in shape.get("cudagraph", {}).get("failures", [])
         ]
     return out + report.get("failures", [])
 
 
 def failure_category(name: str) -> str:
-    """Memory gates are kept apart from numerical correctness gates."""
+    """Execution failures and memory gates are kept apart from numerical ones."""
     if name.startswith("run:"):
-        return "run"
+        return "execution"
     parts = name.split("/")
+    if parts[-1] in EXECUTION_GATES or parts[-1].split(":")[-1] in EXECUTION_GATES:
+        return "execution"
     if parts[-1].startswith("memory:"):
         return "memory"
     for part in parts:
-        for section in ("structure", "recompile", "cudagraph"):
+        for section in ("structure", "recompile", "multilayer", "cudagraph"):
             if part == section or (section == "cudagraph" and part.startswith(section)):
                 return section
     return "numerical"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--smoke", action="store_true")
-    args = parser.parse_args()
+CATEGORIES = (
+    "numerical",
+    "memory",
+    "structure",
+    "recompile",
+    "multilayer",
+    "cudagraph",
+    "execution",
+)
 
+
+def coverage(report) -> dict:
+    """What ran: completed, execution_error or untested, per case and phase."""
+    out = {}
+    for key, shape in report.get("shapes", {}).items():
+        cases = shape.get("cases", {})
+        out[key] = {
+            "cases_completed": sum(
+                c.get("status") == "completed" for c in cases.values()
+            ),
+            "cases_execution_error": [
+                n for n, c in cases.items() if c.get("status") != "completed"
+            ],
+            "case_phases_untested": {
+                n: [p for p, st in c.get("phases", {}).items() if st == "untested"]
+                for n, c in cases.items()
+                if any(st == "untested" for st in c.get("phases", {}).values())
+            },
+            "shape_phases": shape.get("phases", {}),
+        }
+    for key in report.get("shapes_not_run", []):
+        out[key] = {"shape_phases": "untested: process did not report"}
+    return out
+
+
+def summarize(report) -> dict:
+    data = {k: v for k, v in report.items() if not k.startswith("_")}
+    data["all_failures"] = failures(report)
+    data["failures_by_category"] = {
+        c: [f for f in data["all_failures"] if failure_category(f) == c]
+        for c in CATEGORIES
+    }
+    data["coverage"] = coverage(report)
+    return data
+
+
+def run_child(shape_index: int, output: Path, smoke: bool) -> None:
+    """Validate one shape in this (fresh) process and write its report."""
     import torch
 
     import vllm.model_executor.models.llama as llama
-    from vllm.config import DeviceConfig
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
         init_distributed_environment,
         initialize_model_parallel,
     )
 
-    device = "cpu" if args.smoke else "cuda"
+    shape = (SMOKE_SHAPES if smoke else SHAPES)[shape_index]
     report = {
-        "smoke": args.smoke,
+        "shape": list(shape),
+        "pid": os.getpid(),
+        "completed": False,
         "llama_origin": llama.__file__,
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
-        "capture_limit": CAPTURE_LIMIT,
-        "thresholds_source": "validate-e1-mlp.py (frozen; not tuned to results)",
-        "thresholds": dict(
-            chunk_nrmse=MLP.CHUNK_NRMSE_LIMIT,
-            error_ratio=MLP.ERROR_RATIO_LIMIT,
-            error_floor_fraction=MLP.ERROR_FLOOR_FRACTION,
-        ),
+        "recompile_limit": torch._dynamo.config.recompile_limit,
         "shapes": {},
         "failures": [],
-        "_device_kw": {"device_config": DeviceConfig(device="cpu")}
-        if args.smoke
-        else {},
+        "_device_kw": {"device_config": DeviceConfig(device="cpu")} if smoke else {},
     }
+    gate_rec = {"gates": {}, "failures": []}
+    gate(
+        gate_rec,
+        "compiled:default_recompile_limit",
+        report["recompile_limit"] == DEFAULT_RECOMPILE_LIMIT,
+        limit=report["recompile_limit"],
+    )
+    report["failures"] += gate_rec["failures"]
+    report["limit_gate"] = gate_rec["gates"]
 
     def save():
-        data = {k: v for k, v in report.items() if not k.startswith("_")}
-        data["all_failures"] = failures(report)
-        data["failures_by_category"] = {
-            c: [f for f in data["all_failures"] if failure_category(f) == c]
-            for c in (
-                "numerical",
-                "memory",
-                "structure",
-                "recompile",
-                "cudagraph",
-                "run",
-            )
-        }
-        args.output.write_text(json.dumps(data, indent=2, default=str))
+        output.write_text(json.dumps(summarize(report), indent=2, default=str))
 
-    if not args.smoke:
+    if not smoke:
         assert torch.cuda.is_available() and torch.accelerator.device_count() == 1
         torch.accelerator.set_device_index(0)
         report["gpu"] = torch.cuda.get_device_name(0)
         assert "A100" in report["gpu"], report["gpu"]
-    shapes = SHAPES[:1] if args.smoke else SHAPES
-    backend = "aot_eager" if args.smoke else "inductor"
-    from vllm.config import VllmConfig, set_current_vllm_config
-
+    backend = "aot_eager" if smoke else "inductor"
     with (
         set_current_vllm_config(VllmConfig(**report["_device_kw"])),
         tempfile.TemporaryDirectory() as tmp,
@@ -574,25 +803,111 @@ def main() -> None:
             world_size=1,
             rank=0,
             local_rank=0,
-            backend="gloo" if args.smoke else "nccl",
+            backend="gloo" if smoke else "nccl",
             distributed_init_method=f"file://{tmp}/store",
         )
         initialize_model_parallel(1, 1)
         try:
-            for shape in shapes:
-                run_shape(report, shape, device, backend, args.smoke, save)
+            device = "cpu" if smoke else "cuda"
+            run_shape(report, shape, device, backend, smoke, save)
         except Exception as e:
             report["failures"].append(f"run: {type(e).__name__}: {e}")
             report["trace"] = traceback.format_exc()
         finally:
+            report["completed"] = True
             save()
-            if not args.smoke:
+            if not smoke:
                 cleanup_dist_env_and_memory()
-    failed = failures(report)
-    by_category = {}
-    for f in failed:
-        by_category.setdefault(failure_category(f), []).append(f)
-    print(json.dumps({"count": len(failed), "by_category": by_category}, indent=2))
+
+
+def run_parent(output: Path, smoke: bool) -> dict:
+    """Each shape in its own fresh process, so Dynamo caches never accumulate."""
+    shapes = SMOKE_SHAPES if smoke else SHAPES
+    report = {
+        "smoke": smoke,
+        "isolation": "one fresh process per shape",
+        "capture_limit": CAPTURE_LIMIT,
+        "thresholds_source": "validate-e1-mlp.py (frozen; not tuned to results)",
+        "thresholds": dict(
+            chunk_nrmse=MLP.CHUNK_NRMSE_LIMIT,
+            error_ratio=MLP.ERROR_RATIO_LIMIT,
+            error_floor_fraction=MLP.ERROR_FLOOR_FRACTION,
+        ),
+        "processes": {},
+        "shapes": {},
+        "shapes_not_run": [],
+        "failures": [],
+    }
+    for i, shape in enumerate(shapes):
+        key = "/".join(map(str, shape))
+        child_out = output.with_name(f"{output.stem}.shape{i}.json")
+        log = output.with_name(f"{output.stem}.shape{i}.log")
+        child_out.unlink(missing_ok=True)
+        cmd = [
+            sys.executable,
+            str(HERE / Path(__file__).name),
+            "--output",
+            str(child_out),
+            "--shape-index",
+            str(i),
+        ] + (["--smoke"] if smoke else [])
+        with open(log, "w") as f:
+            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
+        child = json.loads(child_out.read_text()) if child_out.exists() else {}
+        info = {
+            k: child.get(k)
+            for k in (
+                "pid",
+                "gpu",
+                "torch_version",
+                "cuda_version",
+                "recompile_limit",
+                "llama_origin",
+                "limit_gate",
+                "completed",
+                "trace",
+            )
+        }
+        info.update(exit_code=code, log=str(log))
+        report["processes"][key] = info
+        ok = (
+            code in (0, 1)
+            and child.get("completed") is True
+            and key in child.get("shapes", {})
+        )
+        if not ok:
+            report["failures"].append(f"{key}/shape_process_completed")
+            report["shapes_not_run"].append(key)
+        if key in child.get("shapes", {}):
+            report["shapes"][key] = child["shapes"][key]
+        report["failures"] += [f"{key}/{f}" for f in child.get("failures", [])]
+        output.write_text(json.dumps(summarize(report), indent=2, default=str))
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--shape-index", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.shape_index is not None:
+        run_child(args.shape_index, args.output, args.smoke)
+        return
+    data = summarize(run_parent(args.output, args.smoke))
+    args.output.write_text(json.dumps(data, indent=2, default=str))
+    failed = data["all_failures"]
+    by_category = {c: f for c, f in data["failures_by_category"].items() if f}
+    print(
+        json.dumps(
+            {
+                "count": len(failed),
+                "by_category": by_category,
+                "coverage": data["coverage"],
+            },
+            indent=2,
+        )
+    )
     sys.exit(1 if failed else 0)
 
 

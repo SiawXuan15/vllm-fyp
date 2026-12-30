@@ -358,6 +358,151 @@ def check_probe() -> None:
     )
 
 
+ONE_PROCESS = textwrap.dedent("""
+    # The validator's old behaviour: every shape in one process.
+    import importlib.util, json, sys, tempfile
+    from pathlib import Path
+    path = Path(sys.argv[1])
+    spec = importlib.util.spec_from_file_location("v", path)
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import init_distributed_environment
+    from vllm.distributed import initialize_model_parallel
+    def broken(*a, **k):
+        raise RuntimeError("injected multilayer fault")
+    v.multilayer_phase = broken
+    kw = {"device_config": DeviceConfig(device="cpu")}
+    report = {"shapes": {}, "failures": [], "_device_kw": kw}
+    with set_current_vllm_config(VllmConfig(**kw)), \\
+            tempfile.TemporaryDirectory() as t:
+        init_distributed_environment(1, 0, f"file://{t}/s", 0, "gloo")
+        initialize_model_parallel(1, 1)
+        for shape in v.SMOKE_SHAPES:
+            v.run_shape(report, shape, "cpu", "aot_eager", True, lambda: None)
+    print(json.dumps(v.summarize(report), default=str))
+""")
+
+
+def check_validator_isolation() -> None:
+    """Reproduces NSCC job 26633348 (recompile limit hit on the second shape)."""
+    import importlib.util
+
+    validator = SCRIPTS / "validate-e1-op.py"
+    env = dict(os.environ)
+    out = subprocess.run(
+        [sys.executable, "-c", ONE_PROCESS, str(validator)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    try:
+        d = json.loads(out.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        check("isolation:one_process_repro_ran", False, out.stderr[-500:])
+        return
+    first, second = (
+        d["shapes"]["/".join(map(str, s))] for s in ((64, 128, 16), (32, 96, 8))
+    )
+    errors = [
+        c["gates"].get("case_completed", {}).get("error", "")
+        for c in second["cases"].values()
+    ]
+    check(
+        "isolation:one_process_hits_recompile_limit_on_second_shape",
+        second["graph_counts"] == {"ref": 1, "op0": 1}
+        and first["graph_counts"] == {"ref": 2, "op0": 2, "opc": 2}
+        and errors
+        and all("FailOnRecompileLimitHit" in e for e in errors),
+        (first["graph_counts"], second["graph_counts"], errors[:1]),
+    )
+    cats = d["failures_by_category"]
+    check(
+        "execution:case_exceptions_are_execution_failures",
+        all(c["status"] == "execution_error" for c in second["cases"].values())
+        and all(
+            c["phases"]["compiled"] == "execution_error"
+            for c in second["cases"].values()
+        )
+        and cats["execution"]
+        and not cats["numerical"],
+        {k: len(v) for k, v in cats.items()},
+    )
+    check(
+        "execution:untested_phases_not_passes",
+        set(second["phases"].values()) == {"untested"}
+        and "recompile" not in second
+        and "multilayer" not in second
+        and d["coverage"]["32/96/8"]["cases_completed"] == 0,
+        second["phases"],
+    )
+    check(
+        "execution:shape_phase_exception_is_execution_failure",
+        first["phases"]["multilayer"] == "execution_error"
+        and first["phases"]["recompile"] == "completed"
+        and any(f.endswith("multilayer/phase_completed") for f in cats["execution"]),
+        first["phases"],
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        result = Path(tmp) / "result.json"
+        run = subprocess.run(
+            [sys.executable, str(validator), "--smoke", "--output", str(result)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        d = json.loads(result.read_text()) if result.exists() else {}
+    procs = d.get("processes", {})
+    check(
+        "isolation:fresh_process_per_shape_passes",
+        run.returncode == 0
+        and len(procs) == 2
+        and len({p["pid"] for p in procs.values()}) == 2
+        and all(p["recompile_limit"] == 8 for p in procs.values())
+        and all(
+            sh["graph_counts"] == {"ref": 2, "op0": 2, "opc": 2}
+            and set(sh["phases"].values()) == {"completed"}
+            for sh in d["shapes"].values()
+        )
+        and not d["all_failures"],
+        (run.returncode, d.get("all_failures", [])[:3], run.stderr[-300:]),
+    )
+    check(
+        "multilayer:32_layers_compile_once_no_recompile",
+        all(
+            sh["multilayer"]["gates"]["multilayer:graphs_not_per_layer"][
+                "warm_up_graphs"
+            ]
+            <= 2
+            and not sh["multilayer"]["failures"]
+            for sh in d.get("shapes", {}).values()
+        ),
+    )
+
+    spec = importlib.util.spec_from_file_location("validator", validator)
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    real_run = v.subprocess.run
+    v.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=-11)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = v.summarize(v.run_parent(Path(tmp) / "r.json", smoke=True))
+    finally:
+        v.subprocess.run = real_run
+    check(
+        "execution:crashed_shape_process_is_execution_failure",
+        len(data["failures_by_category"]["execution"]) == 2
+        and data["shapes"] == {}
+        and len(data["shapes_not_run"]) == 2
+        and all(
+            str(c["shape_phases"]).startswith("untested")
+            for c in data["coverage"].values()
+        ),
+        data["failures_by_category"]["execution"],
+    )
+
+
 def main() -> None:
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import (
@@ -383,6 +528,7 @@ def main() -> None:
         check_module()
         check_compiled()
     check_probe()
+    check_validator_isolation()
     print(f"{'FAILED' if FAILURES else 'PASSED'}: {len(FAILURES)} failure(s)")
     sys.exit(1 if FAILURES else 0)
 
