@@ -1790,6 +1790,44 @@ memory study is supplementary and exploratory.
   to every role. On bash < 4.4 (macOS) the jobs end with a known
   empty-array error after their last session; the test tolerates exactly
   that and checks everything else.
+- `tests/run_compiled_diagnosis_regression.py` and
+  `tests/run_chunk_breakdown_regression.py`: the two read-only diagnostics
+  below, on synthetic results with injected faults; both check that the
+  result directories are byte-identical afterwards.
+
+### Diagnosing a failed compiled correctness job (read-only)
+
+Both tools read existing results only, write to an output directory that
+must lie outside every result directory, never re-gate and never change a
+threshold. Their reports separate observations from hypotheses.
+
+- `analysis/diagnose_e1_compiled.py --result R --output-dir OUT
+  [--eager-analysis A] [--compare-caches]`: failed gates, exec records, KV
+  capacity, recompile placement against startup, inactive-request
+  differences per session pair, direct prompt-logprob differences, flips with
+  the reference gap classified, a BF16 logit-grid check and, optionally, the
+  per-arm compile caches. Differing cache entries are observations; they do
+  not show that a kernel caused an output difference.
+- `analysis/chunk_breakdown.py --result R --output-dir OUT [--eager-result E]
+  [--limit L]`: for every direct D1 prompt above the chunk size, every
+  compared position by scheduler step, chunk index and size, absolute row,
+  row within the chunk and relative position, with every nonzero delta and
+  top-1 flip listed. For an unavailable flip gap (E1's top-1 absent from the
+  reference's recorded top-5 plus prompt token), the gap is at least the
+  reference's top-1 minus its 5th-ranked logprob: a lower bound above the
+  limit is a confirmed violation, otherwise the case is inconclusive. The
+  limit is the analyzer's `prompt_logprobs:top1_flips_are_near_ties` limit
+  unless `--limit` is given. With `--eager-result` it also places the eager
+  job's deltas by its fixed chunks. That comparison changes execution mode
+  and chunking policy together, so it cannot attribute a difference to the
+  policy alone. Prompt logprobs exist only for rows that predict a prompt
+  token, so a prompt's last row (for example the 1-row fixed remainder of a
+  4097-token prompt) has no compared position.
+
+For job 26646690, GEMM kernel selection by row count is a hypothesis for why
+only later chunks differ; neither tool tests it, and neither small deltas nor
+identical later outputs exclude an implementation error or earlier KV
+differences.
 
 ### Remaining risks
 
